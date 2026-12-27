@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#F7F8FA" />
+  <link rel="icon" type="image/jpeg" href="/logo.jpg" />
+  <meta name="robots" content="noindex, nofollow" />
+  <title>Admin CMS Studio — Domain Expanders</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@1,9..144,600;1,9..144,700&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet" />
+</head>
+<body class="admin-body">
+  <!-- Local Access Gate (Note: client-side only until wired to backend auth) -->
+  <div class="admin-gate" id="adminGate">
+    <form class="admin-gate-card" id="adminGateForm">
+      <div class="admin-gate-brand">
+        <span class="brand-mark brand-mark-logo" aria-hidden="true">
+          <img src="/logo.jpg" alt="" class="brand-logo-img" />
+        </span>
+        <div>
+          <strong class="brand-name">Domain <span>Expanders</span></strong>
+          <span class="brand-sub">RESTRICTED ADMIN CMS</span>
+        </div>
+      </div>
+
+      <h1>Admin Access</h1>
+      <p class="admin-gate-desc" id="gateDesc">Enter your local admin passcode to unlock the CMS studio. This frontend gate prevents casual direct access (connect Supabase Auth for production security).</p>
+
+      <label class="admin-field" for="gateInput">
+        <span id="gateLabel">Passcode</span>
+        <div class="password-wrap">
+          <input type="password" id="gateInput" autocomplete="current-password" placeholder="Enter passcode" aria-describedby="gateDesc gateError" required />
+          <button type="button" class="password-toggle" id="togglePassBtn" aria-label="Show passcode" aria-pressed="false">Show</button>
+        </div>
+      </label>
+
+      <p class="admin-gate-error" id="gateError" role="alert" aria-live="assertive" hidden></p>
+
+      <div class="admin-gate-actions">
+        <button type="submit" class="btn btn-primary" id="gateSubmit">Unlock CMS</button>
+        <a href="index.html" class="btn admin-btn-outline">← Back to Site</a>
+      </div>
+
+      <div class="admin-gate-foot">
+        <button type="button" class="btn-link-subtle" id="resetPassBtn">Reset local passcode</button>
+      </div>
+    </form>
+  </div>
+
+  <div id="adminApp" hidden>
+  <header class="site-header admin-header">
+    <div class="container header-inner">
+      <a href="index.html" class="brand" aria-label="Back to Domain Expanders Website">
+        <span class="brand-mark brand-mark-logo" aria-hidden="true">
+          <img src="/logo.jpg" alt="" class="brand-logo-img" />
+        </span>
+        <span class="brand-text">
+          <span class="brand-name">Domain <span>Expanders</span></span>
+          <span class="brand-sub">ADMIN CMS STUDIO</span>
+        </span>
+      </a>
+
+      <div class="admin-header-actions">
+        <span class="admin-status-pill" id="saveStatus">Saved locally</span>
+        <button type="button" class="btn btn-sm admin-btn-outline" id="exportJsonBtn">Export JSON</button>
+        <label class="btn btn-sm admin-btn-outline" for="importJsonInput">Import JSON</label>
+        <input type="file" id="importJsonInput" accept="application/json" hidden />
+        <button type="button" class="btn btn-sm admin-btn-danger" id="resetBtn">Reset</button>
+        <button type="button" class="btn btn-sm admin-btn-outline" id="lockBtn">Lock</button>
+        <a href="index.html" class="btn btn-primary btn-sm">View Site ↗</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="admin-shell container">
+    <aside class="admin-sidebar" aria-label="CMS Sections">
+      <div class="admin-sidebar-note">
+        <span class="mono-label">LOCAL CMS STUDIO</span>
+        <p>Changes save directly to your browser and reflect live across all 6 site pages.</p>
+      </div>
+      <nav class="admin-nav" id="adminNav">
+        <button type="button" class="admin-tab active" data-tab="services">
+          <span>Services</span><strong id="count-services">4</strong>
+        </button>
+        <button type="button" class="admin-tab" data-tab="projects">
+          <span>Projects</span><strong id="count-projects">4</strong>
+        </button>
+        <button type="button" class="admin-tab" data-tab="pipeline">
+          <span>Process Pipeline</span><strong id="count-pipeline">4</strong>
+        </button>
+        <button type="button" class="admin-tab" data-tab="team">
+          <span>Team Directory</span><strong id="count-team">8</strong>
+        </button>
+        <button type="button" class="admin-tab" data-tab="testimonials">
+          <span>Client Reviews</span><strong id="count-testimonials">2</strong>
+        </button>
+        <button type="button" class="admin-tab" data-tab="faqs">
+          <span>FAQs</span><strong id="count-faqs">4</strong>
+        </button>
+        <button type="button" class="admin-tab" data-tab="advisorKb">
+          <span>Advisor KB</span><strong id="count-advisorKb">7</strong>
+        </button>
+      </nav>
+    </aside>
+
+    <section class="admin-workspace" aria-live="polite">
+      <div class="admin-workspace-head">
+        <div>
+          <span class="eyebrow eyebrow-light" id="workspaceEyebrow">CMS COLLECTION</span>
+          <h1 id="workspaceTitle">Services</h1>
+        </div>
+        <div class="admin-workspace-actions">
+          <button type="button" class="btn btn-sm admin-btn-outline" id="addItemBtn">+ Add Item</button>
+          <button type="button" class="btn btn-primary btn-sm" id="saveAllBtn">Save Changes</button>
+        </div>
+      </div>
+
+      <div id="adminEditor" class="admin-editor"></div>
+    </section>
+  </main>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+  <script type="module" src="/src/admin.ts"></script>
+</body>
+</html>

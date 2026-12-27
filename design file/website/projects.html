@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#F7F8FA" />
+  <link rel="icon" type="image/jpeg" href="/logo.jpg" />
+  <meta name="description" content="Explore Domain Expanders' live production systems: DE ERP Cloud, PublicSpark, Eventure Events, and NB Homes Enterprise." />
+  <title>Projects — Domain Expanders</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@1,9..144,600;1,9..144,700&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet" />
+</head>
+<body data-page="projects">
+  <div id="shell-header"></div>
+
+  <main id="main-content">
+    <section class="page-hero">
+      <div class="container">
+        <div class="eyebrow eyebrow-light">CASE STUDIES &amp; PORTFOLIO</div>
+        <h1>Products We're <em>Proud Of</em></h1>
+        <p class="hero-lead">Live production systems, enterprise SaaS engines, and regional digital platforms engineered for real-world scale. Swipe or drag horizontally to explore each build.</p>
+      </div>
+    </section>
+
+    <section class="section section-dark" id="work">
+      <div class="container">
+        <div class="work-track-wrap">
+          <div class="work-controls">
+            <span class="mono-label text-on-dark-muted">SWIPE OR DRAG TO EXPLORE →</span>
+            <div class="work-arrows">
+              <button type="button" class="icon-btn-dark" id="prevProject" aria-label="Previous project">←</button>
+              <button type="button" class="icon-btn-dark" id="nextProject" aria-label="Next project">→</button>
+            </div>
+          </div>
+          <div class="project-track" id="projectSpotlight" role="region" aria-label="Featured projects carousel" tabindex="0"></div>
+        </div>
+        <div class="projects-grid" id="projectsGrid"></div>
+      </div>
+    </section>
+
+    <section class="section section-dark" id="testimonials">
+      <div class="container container-narrow">
+        <div class="text-center section-head-compact">
+          <div class="eyebrow eyebrow-dark">WHAT LEADERS SAY</div>
+          <h2>Client Trust &amp; Reviews</h2>
+          <p class="section-sub section-sub-dark">Verified 5.0 / 5.0 client partner ratings across production builds.</p>
+        </div>
+        <div class="review-stage" id="reviewStage"></div>
+        <div class="review-controls">
+          <button type="button" class="icon-btn-dark" id="prevReview" aria-label="Previous testimonial">←</button>
+          <span class="mono-label text-on-dark-muted tabular-nums" id="reviewCounter">01 / 02</span>
+          <button type="button" class="icon-btn-dark" id="nextReview" aria-label="Next testimonial">→</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="shell-footer"></div>
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>

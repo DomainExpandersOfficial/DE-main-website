@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#F7F8FA" />
+  <link rel="icon" type="image/jpeg" href="/logo.jpg" />
+  <meta name="description" content="Frequently asked questions about Domain Expanders' delivery timelines, AI-first architecture, scalability, and support." />
+  <title>FAQ — Domain Expanders</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@1,9..144,600;1,9..144,700&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet" />
+</head>
+<body data-page="faq">
+  <div id="shell-header"></div>
+
+  <main id="main-content">
+    <section class="page-hero">
+      <div class="container">
+        <div class="eyebrow eyebrow-light">EVERYTHING YOU NEED TO KNOW</div>
+        <h1>Frequently Asked <em>Questions</em></h1>
+        <p class="hero-lead">Clear answers for decision makers on delivery timelines, AI-first architecture, scalability, and ongoing support.</p>
+      </div>
+    </section>
+
+    <section class="section section-light" id="faq">
+      <div class="container faq-layout">
+        <aside class="faq-aside">
+          <div class="eyebrow eyebrow-light">DIRECT SUPPORT</div>
+          <h2>Still Have Questions?</h2>
+          <p class="section-sub">Need a dedicated ERP, autonomous AI pod, or high-concurrency platform scoped?</p>
+          <div class="faq-callout">
+            <span class="mono-label text-accent-deep">CUSTOM ARCHITECTURE REQUIREMENT?</span>
+            <p>Reach our engineering pod directly for a 24-hour response.</p>
+            <a href="#contact" class="inline-link">Speak with our core pod →</a>
+          </div>
+        </aside>
+        <div class="faq-list" id="faqList"></div>
+      </div>
+    </section>
+
+    <section class="section section-lavender" id="advisor">
+      <div class="container container-narrow">
+        <div class="text-center section-head-compact">
+          <div class="eyebrow eyebrow-light">INTERACTIVE DISCOVERY ENGINE</div>
+          <h2>Ask Our System Anything</h2>
+          <p class="section-sub">Instant answers sourced directly from Domain Expanders' documentation and team directory.</p>
+        </div>
+        <div class="advisor-card">
+          <form class="advisor-form" id="advisorForm">
+            <label for="advisorInput" class="sr-only">Ask a question about Domain Expanders</label>
+            <input type="text" id="advisorInput" placeholder="Ask about delivery timeline, AI-first engineering, PublicSpark, DE ERP, or contacting the team..." autocomplete="off" />
+            <button type="submit" class="btn btn-primary btn-sm">Ask →</button>
+          </form>
+          <div class="advisor-chips">
+            <button type="button" class="chip-btn" data-prompt="How long does a project take?">Delivery timeline</button>
+            <button type="button" class="chip-btn" data-prompt="What does AI-first engineering mean?">AI-first engineering</button>
+            <button type="button" class="chip-btn" data-prompt="Tell me about PublicSpark">PublicSpark portal</button>
+            <button type="button" class="chip-btn" data-prompt="Who leads Domain Expanders?">Leadership team</button>
+          </div>
+          <div class="advisor-output" id="advisorOutput" hidden>
+            <div class="advisor-output-head">
+              <span class="mono-label text-mint-deep">SYSTEM RESPONSE</span>
+              <span class="badge-subtle" id="advisorTag">VERIFIED DATA</span>
+            </div>
+            <p id="advisorAnswer"></p>
+            <a id="advisorCta" href="#contact" class="inline-link">Speak with our core pod →</a>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="shell-footer"></div>
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>

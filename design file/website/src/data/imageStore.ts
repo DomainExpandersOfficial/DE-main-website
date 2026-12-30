@@ -62,6 +62,32 @@ export function teamPhotoKey(email: string, index: number): string {
   return slug ? `email:${slug}` : `idx:${index}`;
 }
 
+export function stableTeamPhotoKey(member: { id?: string; email: string }, index: number): string {
+  if (member.id && member.id.trim()) {
+    return `id:${member.id.trim()}`;
+  }
+  return teamPhotoKey(member.email, index);
+}
+
+/**
+ * Loads a team photo preferring the stable ID key, then falling back to legacy
+ * email/index keys so existing uploaded photos are preserved after upgrades.
+ */
+export async function loadTeamPhotoWithFallback(
+  member: { id?: string; email: string },
+  index: number
+): Promise<Blob | undefined> {
+  if (member.id && member.id.trim()) {
+    const byId = await getTeamPhoto(`id:${member.id.trim()}`).catch(() => undefined);
+    if (byId) return byId;
+  }
+  const byEmail = member.email.trim()
+    ? await getTeamPhoto(`email:${member.email.trim().toLowerCase()}`).catch(() => undefined)
+    : undefined;
+  if (byEmail) return byEmail;
+  return getTeamPhoto(`idx:${index}`).catch(() => undefined);
+}
+
 export function projectPhotoKey(id: string, index: number): string {
   const slug = id.trim().toLowerCase();
   return slug ? `project:${slug}` : `project-idx:${index}`;

@@ -26,15 +26,6 @@ export function showToast(text: string): void {
   }, 2400);
 }
 
-export async function copyText(value: string, label: string): Promise<void> {
-  try {
-    await navigator.clipboard.writeText(value);
-    showToast(`Copied ${label}: ${value}`);
-  } catch {
-    showToast(`${label}: ${value}`);
-  }
-}
-
 export function wireKeyboardTabs(
   container: ParentNode,
   selector: string,

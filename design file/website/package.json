@@ -7,6 +7,8 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
+    "test": "node --test tests/regression.test.mjs",
+    "verify": "npm run typecheck && npm run build && npm test",
     "preview": "vite preview"
   },
   "devDependencies": {

@@ -4962,3 +4962,28 @@ body.intro-active {
     rgba(255, 255, 255, 0) 100%
   );
 }
+
+.empty-state-msg {
+  padding: 28px 24px;
+  text-align: center;
+  border-radius: 16px;
+  border: 1px dashed rgba(28, 42, 35, 0.22);
+  background: rgba(255, 255, 255, 0.45);
+  color: var(--ink-muted);
+  font-size: 14.5px;
+}
+
+.noscript-bar {
+  padding: 16px 24px;
+  text-align: center;
+  background: #f9ebea;
+  color: #1c2a23;
+  border-top: 1px solid rgba(28, 42, 35, 0.14);
+  font-size: 14px;
+}
+
+.noscript-bar a {
+  color: #2a5f4a;
+  font-weight: 600;
+  text-decoration: underline;
+}

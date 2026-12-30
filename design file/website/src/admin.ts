@@ -9,8 +9,10 @@ import {
   clearAllTeamPhotos,
   deleteTeamPhoto,
   getTeamPhoto,
+  loadTeamPhotoWithFallback,
   projectPhotoKey,
   saveTeamPhoto,
+  stableTeamPhotoKey,
   teamPhotoKey,
 } from './data/imageStore';
 import type { ServiceItem } from './types';
@@ -88,7 +90,7 @@ async function hydrateAdminTeamPhotos(): Promise<void> {
 
   for (let i = 0; i < state.team.length; i += 1) {
     const m = state.team[i];
-    const blob = await getTeamPhoto(teamPhotoKey(m.email, i)).catch(() => undefined);
+    const blob = await loadTeamPhotoWithFallback(m, i).catch(() => undefined);
     if (blob) {
       photoPreviewUrls.set(i, URL.createObjectURL(blob));
     }
@@ -332,10 +334,14 @@ function renderEditor(): void {
       const member = state.team[idx];
       if (!file || !member) return;
       try {
-        await saveTeamPhoto(teamPhotoKey(member.email, idx), file);
+        if (!member.id) {
+          member.id = `member-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        }
+        await saveTeamPhoto(stableTeamPhotoKey(member, idx), file);
         delete member.photoUrl;
         await hydrateAdminTeamPhotos();
         renderEditor();
+        setStatus('Unsaved changes', true);
         showToast(`Full-quality photo saved for ${member.name}.`);
       } catch {
         showToast('Could not save that image to browser storage.');
@@ -348,6 +354,7 @@ function renderEditor(): void {
       const idx = Number(btn.dataset.removePhoto);
       const member = state.team[idx];
       if (!member) return;
+      await deleteTeamPhoto(stableTeamPhotoKey(member, idx)).catch(() => undefined);
       await deleteTeamPhoto(teamPhotoKey(member.email, idx)).catch(() => undefined);
       delete member.photoUrl;
       await hydrateAdminTeamPhotos();
@@ -399,12 +406,16 @@ function renderEditor(): void {
       const rawVal = input instanceof HTMLInputElement && input.type === 'checkbox' ? input.checked : input.value;
       const target = state[activeTab][idx] as unknown as Record<string, unknown>;
 
-      if (field === 'capabilities' && activeTab === 'services') {
-        target[field] = String(rawVal).split('\n').map((x) => x.trim()).filter(Boolean);
-      } else if (field === 'features') {
-        target[field] = String(rawVal).split('\n').map((x) => x.trim()).filter(Boolean);
+      const parseList = (value: unknown, sep: '\n' | ','): string[] =>
+        String(value)
+          .split(sep)
+          .map((x) => x.trim())
+          .filter(Boolean);
+
+      if (field === 'features' || (field === 'capabilities' && activeTab === 'services')) {
+        target[field] = parseList(rawVal, '\n');
       } else if (field === 'tags' || field === 'keys' || (field === 'capabilities' && activeTab === 'pipeline')) {
-        target[field] = String(rawVal).split(',').map((x) => x.trim()).filter(Boolean);
+        target[field] = parseList(rawVal, ',');
       } else if (field === 'rating') {
         target[field] = Math.max(1, Math.min(5, Number(rawVal) || 5));
       } else {
@@ -420,7 +431,7 @@ function addNewItem(): void {
   const n = String(state[activeTab].length + 1).padStart(2, '0');
   if (activeTab === 'services') {
     const item: ServiceItem = {
-      id: 'engineering',
+      id: `service-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       number: n,
       title: 'NEW SERVICE',
       badge: 'CUSTOM',
@@ -462,7 +473,13 @@ function addNewItem(): void {
       coord: 'SYS.OPS',
     });
   } else if (activeTab === 'team') {
-    state.team.push({ name: 'New Member', initials: 'NM', role: 'Role', email: 'name@domainexpanders.in' });
+    state.team.push({
+      id: `member-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      name: 'New Member',
+      initials: 'NM',
+      role: 'Role',
+      email: 'name@domainexpanders.in',
+    });
   } else if (activeTab === 'testimonials') {
     state.testimonials.push({ id: `rev-${Date.now()}`, author: 'Client Name', initials: 'CN', company: 'Company', rating: 5, note: 'Verified client review quote.' });
   } else if (activeTab === 'faqs') {

@@ -1,3 +1,4 @@
+import { CONTACT } from './data/siteData';
 import { waUrl } from './utils/ui';
 
 export type PageKey = 'home' | 'services' | 'projects' | 'process' | 'about' | 'faq';
@@ -85,10 +86,10 @@ export function mountShell(activePage: PageKey): void {
         <div class="drawer-footer">
           <p class="drawer-kicker">CHANNELS &amp; SOCIALS</p>
           <div class="drawer-channels">
-            <a href="https://wa.me/917898832506" target="_blank" rel="noopener noreferrer">WhatsApp ↗</a>
-            <a href="mailto:domainexpanders7@gmail.com">Email</a>
-            <a href="https://linkedin.com/company/domain-expanders" target="_blank" rel="noopener noreferrer">LinkedIn ↗</a>
-            <a href="https://github.com/domainexpanders" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
+            <a href="${CONTACT.whatsappUrl}" target="_blank" rel="noopener noreferrer">WhatsApp ↗</a>
+            <a href="mailto:${CONTACT.email}">Email</a>
+            <a href="${CONTACT.linkedinUrl}" target="_blank" rel="noopener noreferrer">LinkedIn ↗</a>
+            <a href="${CONTACT.githubUrl}" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
           </div>
           <div class="drawer-status">
             <span>YOUR DOMAIN. YOUR EMPIRE.</span>
@@ -118,24 +119,24 @@ export function mountShell(activePage: PageKey): void {
       <footer class="site-footer" id="contact">
         <div class="container">
           <div class="contact-cards">
-            <a class="contact-card" href="mailto:domainexpanders7@gmail.com">
+            <a class="contact-card" href="mailto:${CONTACT.email}">
               <span class="mono-label">EMAIL DIRECT</span>
-              <strong>domainexpanders7@gmail.com</strong>
+              <strong>${CONTACT.email}</strong>
               <span class="contact-arrow" aria-hidden="true">↗</span>
             </a>
-            <a class="contact-card" href="https://wa.me/917898832506" target="_blank" rel="noopener noreferrer">
+            <a class="contact-card" href="${CONTACT.whatsappUrl}" target="_blank" rel="noopener noreferrer">
               <span class="mono-label">WHATSAPP CHAT</span>
-              <strong class="tabular-nums">+91 78988 32506</strong>
+              <strong class="tabular-nums">${CONTACT.phoneDisplay}</strong>
               <span class="contact-arrow" aria-hidden="true">↗</span>
             </a>
-            <a class="contact-card" href="https://linkedin.com/company/domain-expanders" target="_blank" rel="noopener noreferrer">
+            <a class="contact-card" href="${CONTACT.linkedinUrl}" target="_blank" rel="noopener noreferrer">
               <span class="mono-label">LINKEDIN NETWORK</span>
-              <strong>in/domain-expanders</strong>
+              <strong>${CONTACT.linkedinHandle}</strong>
               <span class="contact-arrow" aria-hidden="true">↗</span>
             </a>
-            <a class="contact-card" href="https://github.com/domainexpanders" target="_blank" rel="noopener noreferrer">
+            <a class="contact-card" href="${CONTACT.githubUrl}" target="_blank" rel="noopener noreferrer">
               <span class="mono-label">GITHUB REPO</span>
-              <strong>@domainexpanders</strong>
+              <strong>${CONTACT.githubHandle}</strong>
               <span class="contact-arrow" aria-hidden="true">↗</span>
             </a>
           </div>
@@ -155,8 +156,8 @@ export function mountShell(activePage: PageKey): void {
                 <span>ZERO TECH DEBT</span>
               </div>
               <div class="footer-socials">
-                <a href="https://x.com/domainexpanders" target="_blank" rel="noopener noreferrer">X / Twitter ↗</a>
-                <a href="https://instagram.com/domainexpanders" target="_blank" rel="noopener noreferrer">Instagram ↗</a>
+                <a href="${CONTACT.xUrl}" target="_blank" rel="noopener noreferrer">X / Twitter ↗</a>
+                <a href="${CONTACT.instagramUrl}" target="_blank" rel="noopener noreferrer">Instagram ↗</a>
               </div>
             </div>
 

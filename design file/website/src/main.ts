@@ -1,8 +1,9 @@
 import { mountShell, type PageKey } from './layout';
 import { loadCmsState } from './data/cmsStore';
-import { getTeamPhoto, projectPhotoKey, teamPhotoKey } from './data/imageStore';
-import { LEGAL_DOCS } from './data/siteData';
+import { getTeamPhoto, loadTeamPhotoWithFallback, projectPhotoKey } from './data/imageStore';
+import { CONTACT, LEGAL_DOCS } from './data/siteData';
 import type { LegalDoc } from './types';
+import { computeRatingSummary, findAdvisorReply } from './utils/advisor';
 import { escapeHtml, waUrl, wireKeyboardTabs } from './utils/ui';
 
 const CMS = loadCmsState();
@@ -61,23 +62,46 @@ function renderServices(filter: string = 'all'): void {
   });
 }
 
-function initServiceTabs(): void {
-  const bar = document.querySelector('.tabs-bar');
-  const tabs = document.querySelectorAll<HTMLButtonElement>('[data-service-tab]');
+let activeServiceFilter = 'all';
+
+function renderServiceTabs(): void {
+  const bar = document.querySelector<HTMLElement>('.tabs-bar');
+  if (!bar) return;
+
+  if (activeServiceFilter !== 'all' && !SERVICES.some((s) => s.id === activeServiceFilter)) {
+    activeServiceFilter = 'all';
+  }
+
+  const allCount = String(SERVICES.length).padStart(2, '0');
+  const tabsHtml = [
+    `<button type="button" class="tab-btn ${activeServiceFilter === 'all' ? 'active' : ''}" role="tab" aria-selected="${activeServiceFilter === 'all'}" tabindex="${activeServiceFilter === 'all' ? '0' : '-1'}" data-service-tab="all">All Disciplines (${allCount})</button>`,
+    ...SERVICES.map((s) => {
+      const active = activeServiceFilter === s.id;
+      return `<button type="button" class="tab-btn ${active ? 'active' : ''}" role="tab" aria-selected="${active}" tabindex="${active ? '0' : '-1'}" data-service-tab="${escapeHtml(s.id)}">${escapeHtml(s.number)} ${escapeHtml(s.title)}</button>`;
+    }),
+  ].join('');
+  bar.innerHTML = tabsHtml;
+
+  const tabs = bar.querySelectorAll<HTMLButtonElement>('[data-service-tab]');
   tabs.forEach((tab) => {
     tab.addEventListener('click', () => {
+      activeServiceFilter = tab.dataset.serviceTab ?? 'all';
       tabs.forEach((t) => {
-        t.classList.remove('active');
-        t.setAttribute('aria-selected', 'false');
-        t.setAttribute('tabindex', '-1');
+        const isActive = t === tab;
+        t.classList.toggle('active', isActive);
+        t.setAttribute('aria-selected', String(isActive));
+        t.setAttribute('tabindex', isActive ? '0' : '-1');
       });
-      tab.classList.add('active');
-      tab.setAttribute('aria-selected', 'true');
-      tab.setAttribute('tabindex', '0');
-      renderServices(tab.dataset.serviceTab ?? 'all');
+      renderServices(activeServiceFilter);
     });
   });
-  if (bar) wireKeyboardTabs(bar, '[data-service-tab]', 'horizontal');
+}
+
+function initServiceTabs(): void {
+  const bar = document.querySelector('.tabs-bar');
+  if (!bar) return;
+  renderServiceTabs();
+  wireKeyboardTabs(bar, '[data-service-tab]', 'horizontal');
 }
 
 // ==========================================================================
@@ -86,6 +110,15 @@ function initServiceTabs(): void {
 async function renderProjectTrack(): Promise<void> {
   const track = document.getElementById('projectSpotlight');
   if (!track) return;
+
+  const controls = document.querySelector<HTMLElement>('.work-controls');
+  if (PROJECTS.length === 0) {
+    if (controls) controls.hidden = true;
+    track.innerHTML = `<div class="empty-state-msg">No projects published yet. Add projects from Admin CMS.</div>`;
+    return;
+  }
+  if (controls) controls.hidden = PROJECTS.length <= 1;
+  activeProjectIdx = Math.max(0, Math.min(PROJECTS.length - 1, activeProjectIdx));
 
   const resolvedImages = await Promise.all(
     PROJECTS.map(async (p, i) => {
@@ -176,12 +209,14 @@ function syncProjectTiles(): void {
 
 function initProjectCarousel(): void {
   const track = document.getElementById('projectSpotlight');
-  if (!track) return;
+  if (!track || PROJECTS.length === 0) return;
 
   document.getElementById('prevProject')?.addEventListener('click', () => {
+    if (PROJECTS.length === 0) return;
     scrollToProject((activeProjectIdx - 1 + PROJECTS.length) % PROJECTS.length);
   });
   document.getElementById('nextProject')?.addEventListener('click', () => {
+    if (PROJECTS.length === 0) return;
     scrollToProject((activeProjectIdx + 1) % PROJECTS.length);
   });
 
@@ -241,10 +276,16 @@ function renderProjectsGrid(): void {
   const grid = document.getElementById('projectsGrid');
   if (!grid) return;
 
+  if (PROJECTS.length === 0) {
+    grid.innerHTML = '';
+    return;
+  }
+
+  activeProjectIdx = Math.max(0, Math.min(PROJECTS.length - 1, activeProjectIdx));
   grid.innerHTML = PROJECTS.map(
     (p, i) => `
       <button type="button" class="project-tile ${i === activeProjectIdx ? 'active' : ''}" data-project-idx="${i}" aria-pressed="${i === activeProjectIdx}">
-        <span class="project-tile-num">${escapeHtml(p.number)} // ${escapeHtml(p.tags[0])}</span>
+        <span class="project-tile-num">${escapeHtml(p.number)} // ${escapeHtml(p.tags[0] ?? p.category)}</span>
         <h4>${escapeHtml(p.title)}</h4>
         <p>${escapeHtml(p.metrics)}</p>
       </button>`
@@ -265,8 +306,19 @@ function renderPipeline(): void {
   const detail = document.getElementById('pipelineDetail');
   if (!nav || !detail) return;
 
-  nav.innerHTML = PIPELINE_STAGES.map(
-    (st, i) => `
+  if (PIPELINE_STAGES.length === 0) {
+    nav.innerHTML = '';
+    detail.innerHTML = `<div class="empty-state-msg">No process stages configured yet. Add stages from Admin CMS.</div>`;
+    return;
+  }
+
+  activeStageIdx = Math.max(0, Math.min(PIPELINE_STAGES.length - 1, activeStageIdx));
+
+  // Build buttons once; on subsequent selections update state in place so keyboard focus stays intact
+  const existingBtns = nav.querySelectorAll<HTMLButtonElement>('[data-stage-idx]');
+  if (existingBtns.length !== PIPELINE_STAGES.length) {
+    nav.innerHTML = PIPELINE_STAGES.map(
+      (st, i) => `
       <button type="button" role="tab" aria-selected="${i === activeStageIdx}" tabindex="${i === activeStageIdx ? '0' : '-1'}" class="stage-btn ${i === activeStageIdx ? 'active' : ''}" data-stage-idx="${i}">
         <span class="stage-num">${escapeHtml(st.number)}</span>
         <span>
@@ -274,7 +326,22 @@ function renderPipeline(): void {
           <small>${escapeHtml(st.cmsTitle)}</small>
         </span>
       </button>`
-  ).join('');
+    ).join('');
+
+    nav.querySelectorAll<HTMLButtonElement>('[data-stage-idx]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        activeStageIdx = Number(btn.dataset.stageIdx);
+        renderPipeline();
+      });
+    });
+  } else {
+    existingBtns.forEach((btn, i) => {
+      const isActive = i === activeStageIdx;
+      btn.classList.toggle('active', isActive);
+      btn.setAttribute('aria-selected', String(isActive));
+      btn.setAttribute('tabindex', isActive ? '0' : '-1');
+    });
+  }
 
   const s = PIPELINE_STAGES[activeStageIdx];
   detail.innerHTML = `
@@ -301,13 +368,6 @@ function renderPipeline(): void {
       .join('')}
     </div>
   `;
-
-  nav.querySelectorAll<HTMLButtonElement>('[data-stage-idx]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      activeStageIdx = Number(btn.dataset.stageIdx);
-      renderPipeline();
-    });
-  });
 }
 
 // ==========================================================================
@@ -319,7 +379,7 @@ async function renderTeam(): Promise<void> {
 
   const resolvedPhotos = await Promise.all(
     TEAM.map(async (m, i) => {
-      const blob = await getTeamPhoto(teamPhotoKey(m.email, i)).catch(() => undefined);
+      const blob = await loadTeamPhotoWithFallback(m, i).catch(() => undefined);
       return blob ? URL.createObjectURL(blob) : m.photoUrl;
     })
   );
@@ -356,12 +416,34 @@ async function renderTeam(): Promise<void> {
 function renderReview(): void {
   const stage = document.getElementById('reviewStage');
   const counter = document.getElementById('reviewCounter');
+  const summary = document.getElementById('reviewSummary');
+  const controls = document.querySelector<HTMLElement>('.review-controls');
   if (!stage || !counter) return;
 
+  if (TESTIMONIALS.length === 0) {
+    stage.innerHTML = `<div class="empty-state-msg">No client reviews published yet.</div>`;
+    counter.textContent = '00 / 00';
+    if (summary) summary.textContent = 'No client ratings published yet.';
+    if (controls) controls.hidden = true;
+    return;
+  }
+
+  const summaryData = computeRatingSummary(TESTIMONIALS);
+  const clampedRatings = summaryData.ratings;
+  const avg = summaryData.average;
+  if (summary) {
+    summary.textContent = `${avg.toFixed(1)} / 5.0 average rating across ${summaryData.count} client ${summaryData.count === 1 ? 'review' : 'reviews'}.`;
+  }
+
+  if (controls) controls.hidden = TESTIMONIALS.length <= 1;
+  activeReviewIdx = Math.max(0, Math.min(TESTIMONIALS.length - 1, activeReviewIdx));
+
   const r = TESTIMONIALS[activeReviewIdx];
+  const ratingVal = clampedRatings[activeReviewIdx];
+  const stars = `${'★'.repeat(ratingVal)}${'☆'.repeat(5 - ratingVal)}`;
   stage.innerHTML = `
-    <div class="review-stars" aria-label="${r.rating} out of 5 stars">${'★'.repeat(r.rating)}</div>
-    <span class="review-badge">5.0 / 5.0 VERIFIED RATING</span>
+    <div class="review-stars" aria-label="${ratingVal} out of 5 stars">${stars}</div>
+    <span class="review-badge">${ratingVal.toFixed(1)} / 5.0 PARTNER RATING</span>
     <p class="review-quote">${escapeHtml(r.note)}</p>
     <div class="review-author">
       <div class="review-initials" aria-hidden="true">${escapeHtml(r.initials)}</div>
@@ -371,15 +453,17 @@ function renderReview(): void {
       </div>
     </div>
   `;
-  counter.textContent = `0${activeReviewIdx + 1} / 0${TESTIMONIALS.length}`;
+  counter.textContent = `${String(activeReviewIdx + 1).padStart(2, '0')} / ${String(TESTIMONIALS.length).padStart(2, '0')}`;
 }
 
 function initReviewInteractions(): void {
   const next = () => {
+    if (TESTIMONIALS.length === 0) return;
     activeReviewIdx = (activeReviewIdx + 1) % TESTIMONIALS.length;
     renderReview();
   };
   const prev = () => {
+    if (TESTIMONIALS.length === 0) return;
     activeReviewIdx = (activeReviewIdx - 1 + TESTIMONIALS.length) % TESTIMONIALS.length;
     renderReview();
   };
@@ -472,17 +556,10 @@ function initAdvisor(): void {
   if (!form || !input || !output || !answer || !tag || !cta) return;
 
   const respond = (query: string) => {
-    const q = query.trim().toLowerCase();
+    const q = query.trim();
     if (!q) return;
 
-    const match =
-      ADVISOR_KB.find((item) => item.keys.some((k) => q.includes(k))) ?? {
-        tag: 'DIRECT ADVISORY',
-        answer:
-          'We engineer tailored ERPs, autonomous AI agent workflows, marketing engines, and multi-tenant SaaS platforms (typically delivered in 4–6 weeks). Reach our core pod directly on WhatsApp (+91 78988 32506) or domainexpanders7@gmail.com for a custom architecture breakdown.',
-        ctaText: 'Message our core pod ↗',
-        ctaHref: waUrl(`Hi Domain Expanders! Question: ${query}`),
-      };
+    const match = findAdvisorReply(q, ADVISOR_KB);
 
     tag.textContent = match.tag;
     answer.textContent = match.answer;
@@ -594,8 +671,8 @@ function openLegalModal(id: LegalDoc['id']): void {
       <ul class="modal-list modal-list-single">
         ${doc.points.map((pt) => `<li>${escapeHtml(pt)}</li>`).join('')}
       </ul>
-      <a class="btn btn-primary btn-sm" href="mailto:domainexpanders7@gmail.com">
-        Contact domainexpanders7@gmail.com ↗
+      <a class="btn btn-primary btn-sm" href="mailto:${CONTACT.email}">
+        Contact ${CONTACT.email} ↗
       </a>
     `
   );

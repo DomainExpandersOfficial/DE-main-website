@@ -9,7 +9,20 @@ import type {
   TestimonialItem,
 } from '../types';
 
-export const WHATSAPP_BASE = 'https://wa.me/917898832506';
+export const CONTACT = {
+  email: 'domainexpanders7@gmail.com',
+  phoneDisplay: '+91 78988 32506',
+  whatsappUrl: 'https://wa.me/917898832506',
+  linkedinUrl: 'https://linkedin.com/company/domain-expanders',
+  linkedinHandle: 'in/domain-expanders',
+  githubUrl: 'https://github.com/domainexpanders',
+  githubHandle: '@domainexpanders',
+  xUrl: 'https://x.com/domainexpanders',
+  instagramUrl: 'https://instagram.com/domainexpanders',
+  hours: 'Monday – Saturday, 9:00 AM – 8:00 PM IST',
+} as const;
+
+export const WHATSAPP_BASE = CONTACT.whatsappUrl;
 
 export const SERVICES: ServiceItem[] = [
   {
@@ -348,7 +361,7 @@ export const ADVISOR_KB: AdvisorEntry[] = [
     answer:
       'AI-first engineering means core database schemas, APIs, and background queues are built so autonomous AI agents ingest inputs, make contextual decisions, and execute multi-step workflows 24/7 — targeting up to 85% reduction in manual operations.',
     ctaText: 'Explore AI Capabilities →',
-    ctaHref: '#services',
+    ctaHref: 'services.html#services',
   },
   {
     keys: ['publicspark', 'news', 'media', 'madhya', 'anuppur', 'umaria', 'maihar'],
@@ -364,7 +377,7 @@ export const ADVISOR_KB: AdvisorEntry[] = [
     answer:
       'DE ERP Cloud processes 15 Lakh+ records across school & institutional networks with an accountant fee dashboard, multi-branch library module, biometric & QR attendance, and granular RBAC scheduling.',
     ctaText: 'Inspect Projects →',
-    ctaHref: '#work',
+    ctaHref: 'projects.html#work',
   },
   {
     keys: ['startup', 'enterprise', 'plan', 'price', 'pricing', 'cost'],
@@ -380,13 +393,13 @@ export const ADVISOR_KB: AdvisorEntry[] = [
     answer:
       'Domain Expanders is led by Harsh Vardhan Mishra (Director & CEO), Ankit Mishra (MD), Adarsh Mishra (CMO), Anshu Soni (CTO), Priyanshu Keshrwani (R&D Lead), Aishwary Kumar (UI/UX Designer), Ankur Mishra (Marketing Head — NCR), and Raj Mishra (Marketing Head — Varanasi, Graphic Design & Social Media).',
     ctaText: 'Meet the Team →',
-    ctaHref: '#about',
+    ctaHref: 'about.html#about',
   },
   {
     keys: ['contact', 'email', 'phone', 'whatsapp', 'hours', 'call'],
     tag: '24H RESPONSE SLA',
     answer:
-      'Reach us directly via email (domainexpanders7@gmail.com) or WhatsApp (+91 78988 32506). Working hours: Monday – Saturday, 9:00 AM – 8:00 PM IST.',
+      `Reach us directly via email (${CONTACT.email}) or WhatsApp (${CONTACT.phoneDisplay}). Working hours: ${CONTACT.hours}.`,
     ctaText: 'Open Contact Channels →',
     ctaHref: '#contact',
   },

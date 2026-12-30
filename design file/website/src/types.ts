@@ -1,5 +1,5 @@
 export interface ServiceItem {
-  id: 'marketing' | 'ai' | 'engineering' | 'saas';
+  id: string;
   number: string;
   title: string;
   badge: string;
@@ -42,6 +42,7 @@ export interface PipelineStage {
 }
 
 export interface TeamMember {
+  id?: string;
   name: string;
   initials: string;
   role: string;

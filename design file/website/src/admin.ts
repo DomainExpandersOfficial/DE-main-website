@@ -1,4 +1,3 @@
-import './styles.css';
 import {
   getDefaultCmsState,
   loadCmsState,

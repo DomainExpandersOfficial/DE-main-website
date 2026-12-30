@@ -1,4 +1,3 @@
-import './styles.css';
 import { mountShell, type PageKey } from './layout';
 import { loadCmsState } from './data/cmsStore';
 import { getTeamPhoto, projectPhotoKey, teamPhotoKey } from './data/imageStore';

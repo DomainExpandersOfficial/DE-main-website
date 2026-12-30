@@ -3465,11 +3465,18 @@ body {
   display: block;
 }
 
-/* Footer on Soft Blush (#E8B9B8) with full-width pure white sub-footer */
+/* Footer on Soft Blush (#EECBCA) with eased transition into pure white sub-footer */
 .site-footer {
-  background: #e8b9b8;
+  background: linear-gradient(
+    180deg,
+    #eecbca 0%,
+    #eecbca 76%,
+    #f3dcdb 88%,
+    #f9efef 96%,
+    #fdf9f9 100%
+  );
   color: #2b1d1d;
-  border-top: 1px solid rgba(28, 42, 35, 0.16);
+  border-top: none;
   padding-bottom: 0;
 }
 
@@ -3615,12 +3622,19 @@ body {
   box-shadow: 0 -6px 18px -12px rgba(61, 36, 36, 0.22);
 }
 
-/* Silky Transition Blend between CTA Banner (#F9EBEA) and Footer (#E8B9B8) */
+/* Silky Ease-Out Transition Blend between CTA Banner (#F9EBEA) and Footer (#EECBCA) */
 .cta-banner {
   position: relative;
   border-bottom: none;
   padding-bottom: 108px;
-  background: linear-gradient(180deg, #f9ebea 0%, #f9ebea 58%, #efd0cf 86%, #e8b9b8 100%);
+  background: linear-gradient(
+    180deg,
+    #f9ebea 0%,
+    #f9ebea 48%,
+    #f6e2e1 68%,
+    #f1d4d3 85%,
+    #eecbca 100%
+  );
 }
 
 .cta-banner::after {
@@ -3629,9 +3643,14 @@ body {
   left: 0;
   right: 0;
   bottom: -24px;
-  height: 52px;
-  background: linear-gradient(180deg, rgba(249, 235, 234, 0) 0%, rgba(232, 185, 184, 0.55) 55%, rgba(232, 185, 184, 0) 100%);
-  filter: blur(14px);
+  height: 56px;
+  background: linear-gradient(
+    180deg,
+    rgba(249, 235, 234, 0) 0%,
+    rgba(238, 203, 202, 0.55) 55%,
+    rgba(238, 203, 202, 0) 100%
+  );
+  filter: blur(16px);
   pointer-events: none;
   z-index: 1;
 }
@@ -3702,16 +3721,19 @@ body {
   border-bottom-color: rgba(143, 71, 71, 0.18);
 }
 
-/* Smooth blend from Cream (#F6F4E8) into Blush CTA (#F9EBEA) */
+/* Smooth ease-out blend from Cream (#F6F4E8) into Blush CTA (#F9EBEA) into Footer (#EECBCA) */
 .cta-banner {
   border-top: none;
   padding-top: 112px;
-  background: linear-gradient(180deg,
-      #f6f4e8 0%,
-      #f9ebea 20%,
-      #f9ebea 62%,
-      #efd0cf 86%,
-      #e8b9b8 100%);
+  background: linear-gradient(
+    180deg,
+    #f6f4e8 0%,
+    #f9ebea 18%,
+    #f9ebea 50%,
+    #f6e2e1 70%,
+    #f1d4d3 86%,
+    #eecbca 100%
+  );
 }
 
 /* Smooth fade into dark Projects section (#1C2A23) */
@@ -3813,7 +3835,14 @@ body {
 
 .section-dark+.cta-banner,
 .section-lavender+.cta-banner {
-  background: linear-gradient(180deg, #f9ebea 0%, #f9ebea 62%, #efd0cf 86%, #e8b9b8 100%);
+  background: linear-gradient(
+    180deg,
+    #f9ebea 0%,
+    #f9ebea 48%,
+    #f6e2e1 68%,
+    #f1d4d3 85%,
+    #eecbca 100%
+  );
 }
 
 .section-dark+.cta-banner::before {
@@ -3831,7 +3860,7 @@ body {
 .footer-bottom-bar {
   position: relative;
   border-top: none;
-  background: linear-gradient(180deg, #f8eeee 0%, #ffffff 34%, #ffffff 100%);
+  background: linear-gradient(180deg, #fdf9f9 0%, #ffffff 42%, #ffffff 100%);
 }
 
 .footer-bottom-bar::before {
@@ -3839,10 +3868,15 @@ body {
   position: absolute;
   left: 0;
   right: 0;
-  top: -22px;
-  height: 44px;
-  background: linear-gradient(180deg, rgba(232, 185, 184, 0) 0%, rgba(255, 255, 255, 0.55) 60%, rgba(255, 255, 255, 0) 100%);
-  filter: blur(12px);
+  top: -26px;
+  height: 52px;
+  background: linear-gradient(
+    180deg,
+    rgba(238, 203, 202, 0) 0%,
+    rgba(255, 255, 255, 0.65) 58%,
+    rgba(255, 255, 255, 0) 100%
+  );
+  filter: blur(14px);
   pointer-events: none;
 }
 
@@ -4836,5 +4870,95 @@ body.intro-active {
     #e5eee4 18%,
     #e5eee4 82%,
     #f6f4e8 100%
+  );
+}
+
+/* ==========================================================================
+   FINAL UNIFIED FOOTER & CARDS (#F9EBEA) WITH SMOOTH EASE-OUT TRANSITIONS
+   ========================================================================== */
+.cta-banner,
+.section-dark + .cta-banner,
+.section-lavender + .cta-banner {
+  background: #f6f4e8;
+}
+
+.cta-banner::after {
+  background: linear-gradient(
+    180deg,
+    rgba(246, 244, 232, 0) 0%,
+    rgba(246, 244, 232, 0.85) 55%,
+    rgba(246, 244, 232, 0) 100%
+  );
+}
+
+.site-footer {
+  background: linear-gradient(
+    180deg,
+    /* Hold #F6F4E8 through top contact cards */
+    #f6f4e8 0%,
+    #f6f4e8 60px,
+    /* Smooth cubic ease-in-out from #F6F4E8 → #F9EBEA */
+    #f6f3e8 84px,
+    #f7f1e8 112px,
+    #f7f0e9 144px,
+    #f8eee9 178px,
+    #f9ecea 214px,
+    #f9ebea 250px,
+    /* Hold #F9EBEA across the main footer columns */
+    #f9ebea 78%,
+    /* Smooth cubic ease-in-out from #F9EBEA → #FFFFFF */
+    #faf0ef 84%,
+    #fbf4f3 89%,
+    #fdf8f8 94%,
+    #fefcfc 97%,
+    #ffffff 100%
+  );
+  border-top: none;
+  box-shadow: none;
+}
+
+.site-footer .contact-card,
+.site-footer .footer-brand,
+.site-footer .footer-col,
+.site-footer .footer-badges span {
+  background: #f9ebea;
+  border: 1.25px solid rgba(255, 255, 255, 0.92);
+  box-shadow:
+    0 10px 26px rgba(61, 36, 36, 0.08),
+    0 2px 6px rgba(61, 36, 36, 0.04),
+    0 0 0 0.75px rgba(143, 71, 71, 0.08),
+    inset 0 1.5px 2px rgba(255, 255, 255, 0.95),
+    inset 0 -2px 3px rgba(255, 255, 255, 0.55);
+}
+
+.site-footer .contact-card::before {
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.45) 0%,
+    rgba(255, 255, 255, 0) 100%
+  );
+}
+
+.site-footer .contact-card:hover {
+  background: #fcf4f3;
+  box-shadow:
+    0 14px 32px rgba(61, 36, 36, 0.11),
+    0 3px 8px rgba(61, 36, 36, 0.05),
+    0 0 0 0.75px rgba(143, 71, 71, 0.12),
+    inset 0 1.5px 2px #ffffff,
+    inset 0 -2px 3px rgba(255, 255, 255, 0.7);
+}
+
+.footer-bottom-bar {
+  background: #ffffff;
+  border-top: none;
+}
+
+.footer-bottom-bar::before {
+  background: linear-gradient(
+    180deg,
+    rgba(249, 235, 234, 0) 0%,
+    rgba(255, 255, 255, 0.75) 58%,
+    rgba(255, 255, 255, 0) 100%
   );
 }

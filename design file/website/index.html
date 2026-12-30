@@ -45,9 +45,11 @@
   <link
     href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,600;12..96,700;12..96,800&family=Fraunces:ital,opsz,wght@1,9..144,600;1,9..144,700&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap"
     rel="stylesheet" />
-</head>
-
-<body data-page="home">
+  <style>
+    html, body { background: #f6f4e8; color: #1c2a23; margin: 0; }
+    html.intro-seen-today .intro-screen { display: none !important; }
+  </style>
+  <link rel="stylesheet" href="/src/styles.css" />
   <script>
     (function () {
       try {
@@ -59,6 +61,9 @@
       } catch (e) {}
     })();
   </script>
+</head>
+
+<body data-page="home">
   <div id="introScreen" class="intro-screen" role="dialog" aria-modal="true" aria-label="Welcome intro">
     <div class="intro-inner">
       <div class="intro-terminal">

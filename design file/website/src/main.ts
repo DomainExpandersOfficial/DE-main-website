@@ -23,6 +23,150 @@ let lastFocusedEl: HTMLElement | null = null;
 // ==========================================================================
 // SERVICES (Cisco Underline Tabs + HCLTech Accent Cards)
 // ==========================================================================
+function getServiceGraphic(id: string): string {
+  if (id === 'marketing') {
+    // Flowing concentric waves & expanding ripples
+    return `
+      <svg class="svc-graphic" viewBox="0 0 180 140" fill="none" aria-hidden="true">
+        <g class="svc-layer svc-layer-1">
+          <path d="M 18 110 C 56 64, 114 68, 168 24" stroke="rgba(42,95,74,0.22)" stroke-width="1.4" stroke-linecap="round"/>
+          <path d="M 8 128 C 52 78, 118 82, 176 40" stroke="rgba(184,232,214,0.72)" stroke-width="6" stroke-linecap="round"/>
+        </g>
+        <g class="svc-layer svc-layer-2">
+          <circle cx="132" cy="48" r="52" stroke="rgba(207,233,247,0.75)" stroke-width="1.5"/>
+          <circle cx="132" cy="48" r="36" stroke="rgba(184,232,214,0.78)" stroke-width="1.6" fill="rgba(184,232,214,0.14)"/>
+        </g>
+        <g class="svc-layer svc-layer-3">
+          <circle cx="132" cy="48" r="20" fill="rgba(255,255,255,0.6)" stroke="rgba(255,255,255,0.92)" stroke-width="1.4"/>
+          <circle cx="132" cy="48" r="7" fill="rgba(42,95,74,0.28)"/>
+        </g>
+      </svg>`;
+  }
+  if (id === 'ai') {
+    // Soft interconnected nodes with an organic liquid core
+    return `
+      <svg class="svc-graphic" viewBox="0 0 180 140" fill="none" aria-hidden="true">
+        <g class="svc-layer svc-layer-1">
+          <line x1="68" y1="36" x2="120" y2="58" stroke="rgba(138,124,184,0.34)" stroke-width="1.2"/>
+          <line x1="120" y1="58" x2="156" y2="28" stroke="rgba(42,95,74,0.28)" stroke-width="1.2"/>
+          <line x1="120" y1="58" x2="148" y2="104" stroke="rgba(107,142,174,0.32)" stroke-width="1.2"/>
+          <line x1="120" y1="58" x2="78" y2="96" stroke="rgba(42,95,74,0.24)" stroke-width="1.2"/>
+        </g>
+        <g class="svc-layer svc-layer-2">
+          <path d="M 96 48 C 102 26, 134 24, 146 44 C 158 64, 144 88, 122 86 C 98 84, 90 70, 96 48 Z"
+            fill="rgba(221,214,243,0.42)" stroke="rgba(255,255,255,0.9)" stroke-width="1.4"/>
+          <circle cx="122" cy="56" r="14" fill="rgba(184,232,214,0.52)" stroke="rgba(255,255,255,0.92)" stroke-width="1.2"/>
+        </g>
+        <g class="svc-layer svc-layer-3">
+          <circle cx="68" cy="36" r="6" fill="rgba(207,233,247,0.85)" stroke="#FFFFFF" stroke-width="1.4"/>
+          <circle cx="156" cy="28" r="5" fill="rgba(184,232,214,0.9)" stroke="#FFFFFF" stroke-width="1.3"/>
+          <circle cx="148" cy="104" r="7" fill="rgba(221,214,243,0.88)" stroke="#FFFFFF" stroke-width="1.4"/>
+          <circle cx="78" cy="96" r="4.5" fill="rgba(255,255,255,0.9)" stroke="rgba(42,95,74,0.3)" stroke-width="1.2"/>
+        </g>
+      </svg>`;
+  }
+  if (id === 'engineering') {
+    // Layered translucent geometric ribbons
+    return `
+      <svg class="svc-graphic" viewBox="0 0 180 140" fill="none" aria-hidden="true">
+        <g class="svc-layer svc-layer-1">
+          <polygon points="122,18 168,44 122,70 76,44" fill="rgba(207,233,247,0.38)" stroke="rgba(255,255,255,0.85)" stroke-width="1.3"/>
+        </g>
+        <g class="svc-layer svc-layer-2">
+          <polygon points="122,42 168,68 122,94 76,68" fill="rgba(184,232,214,0.42)" stroke="rgba(42,95,74,0.22)" stroke-width="1.2"/>
+        </g>
+        <g class="svc-layer svc-layer-3">
+          <polygon points="122,66 168,92 122,118 76,92" fill="rgba(255,255,255,0.52)" stroke="rgba(255,255,255,0.95)" stroke-width="1.4"/>
+          <line x1="122" y1="18" x2="122" y2="118" stroke="rgba(42,95,74,0.2)" stroke-width="1.1" stroke-dasharray="3 4"/>
+        </g>
+      </svg>`;
+  }
+  if (id === 'saas') {
+    // Interlocking rounded glass surfaces
+    return `
+      <svg class="svc-graphic" viewBox="0 0 180 140" fill="none" aria-hidden="true">
+        <g class="svc-layer svc-layer-1">
+          <rect x="64" y="16" width="84" height="58" rx="16" fill="rgba(221,214,243,0.38)" stroke="rgba(255,255,255,0.88)" stroke-width="1.3"/>
+        </g>
+        <g class="svc-layer svc-layer-2">
+          <rect x="92" y="42" width="76" height="60" rx="16" fill="rgba(207,233,247,0.44)" stroke="rgba(255,255,255,0.92)" stroke-width="1.4"/>
+        </g>
+        <g class="svc-layer svc-layer-3">
+          <rect x="74" y="64" width="66" height="50" rx="14" fill="rgba(184,232,214,0.38)" stroke="rgba(255,255,255,0.95)" stroke-width="1.4"/>
+          <rect x="88" y="80" width="38" height="4" rx="2" fill="rgba(42,95,74,0.24)"/>
+          <rect x="88" y="90" width="24" height="4" rx="2" fill="rgba(42,95,74,0.16)"/>
+        </g>
+      </svg>`;
+  }
+  // Minimal liquid glass fallback for any custom service created in Admin CMS
+  return `
+    <svg class="svc-graphic" viewBox="0 0 180 140" fill="none" aria-hidden="true">
+      <g class="svc-layer svc-layer-1">
+        <circle cx="128" cy="52" r="44" fill="rgba(184,232,214,0.22)" stroke="rgba(255,255,255,0.8)" stroke-width="1.3"/>
+      </g>
+      <g class="svc-layer svc-layer-2">
+        <circle cx="128" cy="52" r="26" fill="rgba(207,233,247,0.34)" stroke="rgba(255,255,255,0.92)" stroke-width="1.3"/>
+      </g>
+    </svg>`;
+}
+
+function bindServiceCardInteractions(grid: HTMLElement): void {
+  if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  if (window.matchMedia('(hover: none), (pointer: coarse)').matches) return;
+
+  grid.querySelectorAll<HTMLElement>('.service-card').forEach((card) => {
+    let rafId = 0;
+    let targetX = 50;
+    let targetY = 50;
+    let targetRx = 0;
+    let targetRy = 0;
+    let targetLx = 0;
+    let targetLy = 0;
+
+    const flush = () => {
+      rafId = 0;
+      card.style.setProperty('--card-x', `${targetX.toFixed(1)}%`);
+      card.style.setProperty('--card-y', `${targetY.toFixed(1)}%`);
+      card.style.setProperty('--card-rx', `${targetRx.toFixed(2)}deg`);
+      card.style.setProperty('--card-ry', `${targetRy.toFixed(2)}deg`);
+      card.style.setProperty('--card-lx', `${targetLx.toFixed(1)}px`);
+      card.style.setProperty('--card-ly', `${targetLy.toFixed(1)}px`);
+    };
+
+    card.addEventListener(
+      'pointermove',
+      (e) => {
+        const rect = card.getBoundingClientRect();
+        if (!rect.width || !rect.height) return;
+        const px = (e.clientX - rect.left) / rect.width;
+        const py = (e.clientY - rect.top) / rect.height;
+        targetX = px * 100;
+        targetY = py * 100;
+        // Max 2.6° restrained tilt
+        targetRx = (0.5 - py) * 5.2;
+        targetRy = (px - 0.5) * 5.2;
+        // Gentle internal SVG layer shift
+        targetLx = (px - 0.5) * 10;
+        targetLy = (py - 0.5) * 8;
+        if (!rafId) rafId = window.requestAnimationFrame(flush);
+      },
+      { passive: true }
+    );
+
+    card.addEventListener(
+      'pointerleave',
+      () => {
+        targetRx = 0;
+        targetRy = 0;
+        targetLx = 0;
+        targetLy = 0;
+        if (!rafId) rafId = window.requestAnimationFrame(flush);
+      },
+      { passive: true }
+    );
+  });
+}
+
 function renderServices(filter: string = 'all'): void {
   const grid = document.getElementById('servicesGrid');
   if (!grid) return;
@@ -31,7 +175,8 @@ function renderServices(filter: string = 'all'): void {
   grid.innerHTML = list
     .map(
       (s) => `
-      <article class="service-card">
+      <article class="service-card" data-service-id="${escapeHtml(s.id)}">
+        <div class="svc-graphic-wrap" aria-hidden="true">${getServiceGraphic(s.id)}</div>
         <div class="service-top">
           <span class="mono-index">[${escapeHtml(s.number)}]</span>
           <span class="service-badge">${escapeHtml(s.badge)}</span>
@@ -60,6 +205,8 @@ function renderServices(filter: string = 'all'): void {
       if (id) openServiceModal(id);
     });
   });
+
+  bindServiceCardInteractions(grid);
 }
 
 let activeServiceFilter = 'all';
@@ -301,6 +448,89 @@ function renderProjectsGrid(): void {
 // ==========================================================================
 // PIPELINE (#process — Keyboard Accessible Vertical Tabs)
 // ==========================================================================
+function renderPipelineFlow(count: number, activeIdx: number): void {
+  const flow = document.getElementById('pipelineFlow');
+  if (!flow) return;
+  if (count <= 0) {
+    flow.innerHTML = '';
+    return;
+  }
+
+  const startX = 60;
+  const endX = 840;
+  const span = count > 1 ? (endX - startX) / (count - 1) : 0;
+  const pts = Array.from({ length: count }, (_, i) => ({
+    x: count > 1 ? startX + i * span : 450,
+    y: i % 2 === 0 ? 44 : 26,
+  }));
+
+  // Build thin organic wavy curve connecting every stage
+  let d = `M ${pts[0].x} ${pts[0].y}`;
+  for (let i = 1; i < pts.length; i += 1) {
+    const prev = pts[i - 1];
+    const curr = pts[i];
+    const cx = (prev.x + curr.x) / 2;
+    d += ` C ${cx} ${prev.y}, ${cx} ${curr.y}, ${curr.x} ${curr.y}`;
+  }
+
+  const progressPct = count > 1 ? (activeIdx / (count - 1)) * 100 : 100;
+  const dashOffset = Math.max(0, 100 - progressPct);
+
+  let activePath = flow.querySelector<SVGPathElement>('.pf-active-path');
+  const existingNodes = flow.querySelectorAll<HTMLElement>('.pf-node');
+
+  if (!activePath || existingNodes.length !== count) {
+    const nodesHtml = PIPELINE_STAGES.map(
+      (st, i) => `
+      <button type="button" class="pf-node ${i === activeIdx ? 'is-active' : i < activeIdx ? 'is-complete' : ''}" data-flow-idx="${i}" tabindex="-1" aria-label="${escapeHtml(st.phase)}">
+        <span class="pf-node-ring" aria-hidden="true"></span>
+        <span class="pf-node-dot" aria-hidden="true"></span>
+        <span class="pf-node-label">${escapeHtml(st.number)} · ${escapeHtml(st.phase)}</span>
+      </button>`
+    ).join('');
+
+    flow.innerHTML = `
+      <div class="pf-track-svg-wrap">
+        <svg class="pf-svg" viewBox="0 0 900 72" preserveAspectRatio="none" fill="none">
+          <defs>
+            <linearGradient id="pfLineGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+              <stop offset="0%" stop-color="#2A5F4A" stop-opacity="0.72" />
+              <stop offset="52%" stop-color="#8A7CB8" stop-opacity="0.65" />
+              <stop offset="100%" stop-color="#58A891" stop-opacity="0.82" />
+            </linearGradient>
+          </defs>
+          <path class="pf-base-path" d="${d}" stroke="rgba(42, 95, 74, 0.16)" stroke-width="1.6" stroke-linecap="round" />
+          <path class="pf-active-path" d="${d}" stroke="url(#pfLineGrad)" stroke-width="2.4" stroke-linecap="round" pathLength="100" stroke-dasharray="100" stroke-dashoffset="${dashOffset.toFixed(2)}" />
+        </svg>
+      </div>
+      <div class="pf-nodes">${nodesHtml}</div>
+    `;
+
+    flow.querySelectorAll<HTMLButtonElement>('[data-flow-idx]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        activeStageIdx = Number(btn.dataset.flowIdx);
+        renderPipeline();
+      });
+    });
+    activePath = flow.querySelector<SVGPathElement>('.pf-active-path');
+  } else {
+    activePath.setAttribute('stroke-dashoffset', dashOffset.toFixed(2));
+    existingNodes.forEach((node, i) => {
+      const wasActive = node.classList.contains('is-active');
+      node.classList.toggle('is-active', i === activeIdx);
+      node.classList.toggle('is-complete', i < activeIdx);
+      if (i === activeIdx && !wasActive) {
+        // Trigger a single restrained pulse only when a stage becomes active
+        node.classList.remove('is-pulsing');
+        void node.offsetWidth;
+        node.classList.add('is-pulsing');
+      } else if (i !== activeIdx) {
+        node.classList.remove('is-pulsing');
+      }
+    });
+  }
+}
+
 function renderPipeline(): void {
   const nav = document.getElementById('pipelineNav');
   const detail = document.getElementById('pipelineDetail');
@@ -308,11 +538,13 @@ function renderPipeline(): void {
 
   if (PIPELINE_STAGES.length === 0) {
     nav.innerHTML = '';
+    renderPipelineFlow(0, 0);
     detail.innerHTML = `<div class="empty-state-msg">No process stages configured yet. Add stages from Admin CMS.</div>`;
     return;
   }
 
   activeStageIdx = Math.max(0, Math.min(PIPELINE_STAGES.length - 1, activeStageIdx));
+  renderPipelineFlow(PIPELINE_STAGES.length, activeStageIdx);
 
   // Build buttons once; on subsequent selections update state in place so keyboard focus stays intact
   const existingBtns = nav.querySelectorAll<HTMLButtonElement>('[data-stage-idx]');
@@ -344,6 +576,7 @@ function renderPipeline(): void {
   }
 
   const s = PIPELINE_STAGES[activeStageIdx];
+  detail.classList.remove('is-stage-entering');
   detail.innerHTML = `
     <div>
       <div class="pipeline-meta">
@@ -368,6 +601,8 @@ function renderPipeline(): void {
       .join('')}
     </div>
   `;
+  void detail.offsetWidth;
+  detail.classList.add('is-stage-entering');
 }
 
 // ==========================================================================
@@ -879,13 +1114,16 @@ const INTRO_SEEN_KEY = 'de_intro_seen_date';
 
 function initIntroScreen(onComplete: () => void): void {
   const screen = document.getElementById('introScreen');
-  const line1 = document.getElementById('introLine1');
-  const line2 = document.getElementById('introLine2');
-  const cursor1 = document.getElementById('introCursor1');
-  const cursor2 = document.getElementById('introCursor2');
   const skipBtn = document.getElementById('introSkip');
 
-  if (!screen || !line1 || !line2 || !cursor1 || !cursor2) {
+  if (!screen) {
+    onComplete();
+    return;
+  }
+
+  // Skip immediately for reduced-motion preferences without blocking interaction
+  if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    screen.remove();
     onComplete();
     return;
   }
@@ -903,19 +1141,19 @@ function initIntroScreen(onComplete: () => void): void {
   }
 
   let finished = false;
-  const timers: number[] = [];
+  let exitTimer: number | undefined;
 
   const finish = () => {
     if (finished) return;
     finished = true;
-    timers.forEach((id) => window.clearTimeout(id));
+    if (exitTimer !== undefined) window.clearTimeout(exitTimer);
     document.body.classList.remove('intro-active');
     screen.classList.add('is-leaving');
     window.removeEventListener('keydown', onKey);
     onComplete();
     window.setTimeout(() => {
       screen.remove();
-    }, 680);
+    }, 450);
   };
 
   const onKey = (e: KeyboardEvent) => {
@@ -933,50 +1171,118 @@ function initIntroScreen(onComplete: () => void): void {
   screen.addEventListener('click', finish);
   window.addEventListener('keydown', onKey);
 
-  const text1 = 'hi';
-  const text2 = 'welcome to domain expanders!';
+  // Total signature sequence ~1.48s before smooth 0.42s transition (~1.9s total)
+  exitTimer = window.setTimeout(finish, 1480);
+}
 
-  if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
-    line1.textContent = text1;
-    line2.textContent = text2;
-    cursor1.hidden = true;
-    cursor2.hidden = false;
-    timers.push(window.setTimeout(finish, 900));
-    return;
-  }
+function initHeroSculptureParallax(): void {
+  const hero = document.getElementById('hero');
+  const sculpture = document.getElementById('heroSculpture');
+  if (!hero || !sculpture) return;
+  if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  if (window.matchMedia('(max-width: 979px)').matches) return;
+  if (!window.matchMedia('(pointer: fine)').matches) return;
 
-  const typeText = (el: HTMLElement, text: string, speedMs: number, done: () => void) => {
-    let i = 0;
-    const step = () => {
-      if (finished) return;
-      i += 1;
-      el.textContent = text.slice(0, i);
-      if (i < text.length) {
-        const ch = text[i - 1];
-        const delay = ch === ' ' ? speedMs * 0.75 : speedMs + Math.random() * 28;
-        timers.push(window.setTimeout(step, delay));
-      } else {
-        done();
-      }
-    };
-    timers.push(window.setTimeout(step, speedMs));
+  const MAX_OFFSET = 8; // Subtle 6–10px optical glass shift
+  let targetX = 0;
+  let targetY = 0;
+  let currentX = 0;
+  let currentY = 0;
+  let rafId = 0;
+
+  const animate = () => {
+    currentX += (targetX - currentX) * 0.08;
+    currentY += (targetY - currentY) * 0.08;
+    sculpture.style.setProperty('--hero-px', `${currentX.toFixed(2)}px`);
+    sculpture.style.setProperty('--hero-py', `${currentY.toFixed(2)}px`);
+
+    if (Math.abs(targetX - currentX) > 0.05 || Math.abs(targetY - currentY) > 0.05) {
+      rafId = window.requestAnimationFrame(animate);
+    } else {
+      rafId = 0;
+    }
   };
 
-  timers.push(
-    window.setTimeout(() => {
-      typeText(line1, text1, 120, () => {
-        timers.push(
-          window.setTimeout(() => {
-            if (finished) return;
-            cursor1.hidden = true;
-            cursor2.hidden = false;
-            typeText(line2, text2, 58, () => {
-              timers.push(window.setTimeout(finish, 820));
-            });
-          }, 340)
-        );
-      });
-    }, 260)
+  const schedule = () => {
+    if (!rafId) rafId = window.requestAnimationFrame(animate);
+  };
+
+  hero.addEventListener(
+    'pointermove',
+    (e) => {
+      const rect = hero.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      const nx = (e.clientX - rect.left) / rect.width - 0.5;
+      const ny = (e.clientY - rect.top) / rect.height - 0.5;
+      targetX = Math.max(-MAX_OFFSET, Math.min(MAX_OFFSET, nx * MAX_OFFSET * 2));
+      targetY = Math.max(-MAX_OFFSET, Math.min(MAX_OFFSET, ny * MAX_OFFSET * 2));
+      schedule();
+    },
+    { passive: true }
+  );
+
+  hero.addEventListener(
+    'pointerleave',
+    () => {
+      targetX = 0;
+      targetY = 0;
+      schedule();
+    },
+    { passive: true }
+  );
+}
+
+function initLiquidButtons(): void {
+  if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+
+  const selector = '.btn-primary, .cta-banner .btn-white';
+  const setCoords = (btn: HTMLElement, clientX: number, clientY: number) => {
+    const rect = btn.getBoundingClientRect();
+    const x = Math.max(0, Math.min(rect.width, clientX - rect.left));
+    const y = Math.max(0, Math.min(rect.height, clientY - rect.top));
+    btn.style.setProperty('--btn-x', `${x.toFixed(1)}px`);
+    btn.style.setProperty('--btn-y', `${y.toFixed(1)}px`);
+  };
+
+  // Ensure plain trailing arrows (↗ / →) animate smoothly without changing labels
+  document.querySelectorAll<HTMLElement>(selector).forEach((btn) => {
+    if (btn.querySelector('.btn-arrow, span[aria-hidden="true"]')) return;
+    btn.childNodes.forEach((node) => {
+      if (node.nodeType === Node.TEXT_NODE && /[↗→]/.test(node.textContent ?? '')) {
+        const text = node.textContent ?? '';
+        const match = text.match(/^(.*?)([↗→])(.*)$/s);
+        if (!match) return;
+        const frag = document.createDocumentFragment();
+        if (match[1]) frag.appendChild(document.createTextNode(match[1]));
+        const arrow = document.createElement('span');
+        arrow.className = 'btn-arrow';
+        arrow.setAttribute('aria-hidden', 'true');
+        arrow.textContent = match[2];
+        frag.appendChild(arrow);
+        if (match[3]) frag.appendChild(document.createTextNode(match[3]));
+        node.parentNode?.replaceChild(frag, node);
+      }
+    });
+  });
+
+  document.addEventListener(
+    'pointerenter',
+    (e) => {
+      const target = e.target as HTMLElement | null;
+      const btn = target?.closest?.(selector) as HTMLElement | null;
+      if (btn) setCoords(btn, e.clientX, e.clientY);
+    },
+    true
+  );
+
+  document.addEventListener(
+    'pointermove',
+    (e) => {
+      const target = e.target as HTMLElement | null;
+      const btn = target?.closest?.(selector) as HTMLElement | null;
+      if (btn) setCoords(btn, e.clientX, e.clientY);
+    },
+    { passive: true }
   );
 }
 
@@ -1129,6 +1435,24 @@ function initStoryTyping(): void {
   io.observe(el);
 }
 
+function initOffscreenAnimationPause(): void {
+  if (!('IntersectionObserver' in window)) return;
+  const sections = document.querySelectorAll<HTMLElement>(
+    '.hero, .page-hero, .section-light, .section-mint, .cta-banner'
+  );
+  if (sections.length === 0) return;
+
+  const io = new IntersectionObserver(
+    (entries) => {
+      entries.forEach((entry) => {
+        entry.target.classList.toggle('anim-paused', !entry.isIntersecting);
+      });
+    },
+    { rootMargin: '80px 0px' }
+  );
+  sections.forEach((el) => io.observe(el));
+}
+
 function initScrollReveal(): void {
   if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
   const targets = document.querySelectorAll<HTMLElement>(
@@ -1171,8 +1495,10 @@ document.addEventListener('DOMContentLoaded', () => {
   renderFaqs();
   initAdvisor();
   initChrome();
+  initLiquidButtons();
   initHeaderAdaptiveContrast();
   if (activePage === 'home') {
+    initHeroSculptureParallax();
     initIntroScreen(() => {
       initHeroLenisIntro();
     });
@@ -1180,5 +1506,6 @@ document.addEventListener('DOMContentLoaded', () => {
   }
   initCounters();
   initStoryTyping();
+  initOffscreenAnimationPause();
   initScrollReveal();
 });

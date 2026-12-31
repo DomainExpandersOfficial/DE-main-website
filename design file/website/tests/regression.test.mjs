@@ -134,14 +134,16 @@ test('A1 / BUG-01: main.ts applies published revision without dead de:site-updat
   assert.match(cmsStore, /export function loadInitialPublicSite\(/);
 });
 
-test('A1 / BUG-02 & BUG-03: admin.ts loads server draft, blocks publish while dirty, and handles 409 diff', () => {
+test('A1 / BUG-02 & BUG-03: admin.ts loads server draft, blocks publish while dirty, and handles 409 3-way merge', () => {
   const admin = read('src/admin.ts');
   assert.doesNotMatch(admin, /let state:\s*CmsState\s*=\s*loadCmsState\(\)/);
   assert.match(admin, /fetchAdminDraftSite\(\)/);
-  assert.match(admin, /const dirtyTabs = new Set<TabKey>\(\)/);
-  assert.match(admin, /dirtyTabs\.size > 0/);
+  assert.match(admin, /new TabEditTracker\(\)/);
+  assert.match(admin, /threeWayMergeCollection\(/);
+  assert.match(admin, /parseAndValidateImportArchive\(/);
+  assert.match(admin, /\/admin\/revisions\/import/);
+  assert.match(admin, /editTracker\.dirtyCount\(\) > 0/);
   assert.match(admin, /conflictReloadBtn/);
-  assert.match(admin, /conflictReapplyBtn/);
   assert.match(admin, /retryDraftLoadBtn/);
 });
 
@@ -171,6 +173,9 @@ test('A3 / BUG-07: Sales Inbox UI connects leads list, detail, metrics, jobs, an
   assert.match(admin, /createLeadsInbox\(/);
   assert.match(leadsUi, /\/admin\/leads\?/);
   assert.match(leadsUi, /\/admin\/leads\/metrics/);
+  assert.match(leadsUi, /\/admin\/leads\/assignees/);
+  assert.match(leadsUi, /\/follow-ups/);
+  assert.match(leadsUi, /leadFollowUpForm/);
   assert.match(leadsUi, /\/admin\/jobs/);
   assert.match(leadsUi, /expectedVersion/);
   assert.match(leadsUi, /\/convert/);

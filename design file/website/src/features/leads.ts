@@ -74,7 +74,13 @@ const STAGES: LeadStage[] = [
 ];
 
 export interface LeadsInboxHandle {
-  open(canWrite: boolean, canConvert: boolean, currentUserId: string): void;
+  open(canWrite: boolean, canConvert: boolean, currentUserId: string, isManager?: boolean): void;
+}
+
+interface AssigneeOption {
+  id: string;
+  displayName: string;
+  roles: string[];
 }
 
 /**
@@ -92,7 +98,9 @@ export function createLeadsInbox(mountEl: HTMLElement): LeadsInboxHandle {
   let overdueOnly = false;
   let canWrite = false;
   let canConvert = false;
+  let isManager = false;
   let currentUserId = '';
+  let assignees: AssigneeOption[] = [];
   let listController: AbortController | null = null;
   let detailController: AbortController | null = null;
   let showJobs = false;
@@ -266,7 +274,7 @@ export function createLeadsInbox(mountEl: HTMLElement): LeadsInboxHandle {
               <span style="font-size:11px;font-weight:700;color:#2a5f4a;">${escapeHtml(l.reference)}</span>
             </div>
             <div style="font-size:12px;color:#4a5a52;">
-              ${escapeHtml(l.stage.replace(/_/g, ' '))} · ${escapeHtml(l.serviceId ?? 'unspecified')} · ${l.ownerUserId ? 'Assigned' : 'Unassigned'}
+              ${escapeHtml(l.stage.replace(/_/g, ' '))} · ${escapeHtml(l.serviceId ?? 'unspecified')} · ${escapeHtml(ownerLabel(l.ownerUserId))}
             </div>
             ${l.nextAction ? `<div style="font-size:12px;color:#667085;">Next: ${escapeHtml(l.nextAction)}</div>` : ''}
           </button>
@@ -283,6 +291,27 @@ export function createLeadsInbox(mountEl: HTMLElement): LeadsInboxHandle {
         void loadDetail(id);
       });
     });
+  }
+
+  function ownerLabel(ownerId: string | null): string {
+    if (!ownerId) return 'Unassigned';
+    const hit = assignees.find((a) => a.id === ownerId);
+    return hit ? hit.displayName : 'Assigned';
+  }
+
+  function renderAssigneeOptions(selectedId: string | null): string {
+    const opts = isManager
+      ? assignees
+      : assignees.filter((a) => a.id === currentUserId || a.id === selectedId);
+    return (
+      `<option value="" ${selectedId === null ? 'selected' : ''}>Unassigned</option>` +
+      opts
+        .map(
+          (a) =>
+            `<option value="${escapeHtml(a.id)}" ${a.id === selectedId ? 'selected' : ''}>${escapeHtml(a.displayName)} (${escapeHtml(a.roles.join(', '))})</option>`
+        )
+        .join('')
+    );
   }
 
   function renderDetail(): void {
@@ -321,13 +350,28 @@ export function createLeadsInbox(mountEl: HTMLElement): LeadsInboxHandle {
               <input name="nextAction" value="${escapeHtml(lead.nextAction ?? '')}" placeholder="Next action" style="padding:8px;border:1px solid #cfd9d3;border-radius:8px;font:inherit;" />
             </div>
             <input name="lostReason" value="${escapeHtml(lead.lostReason ?? '')}" placeholder="Lost reason (required if LOST)" style="padding:8px;border:1px solid #cfd9d3;border-radius:8px;font:inherit;" />
+            <label style="display:grid;gap:4px;font-size:12px;font-weight:600;">
+              Assigned Owner
+              <select name="ownerUserId" style="padding:8px;border:1px solid #cfd9d3;border-radius:8px;font:inherit;background:#fff;">
+                ${renderAssigneeOptions(lead.ownerUserId)}
+              </select>
+            </label>
             <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
-              <label style="font-size:12px;display:inline-flex;align-items:center;gap:4px;">
-                <input type="checkbox" name="assignToMe" ${lead.ownerUserId === currentUserId ? 'checked' : ''} /> Assign to me
-              </label>
               <button type="submit" class="btn btn-primary btn-sm">Save Update</button>
               ${canConvert ? `<button type="button" id="leadConvertBtn" class="btn btn-sm admin-btn-outline" ${isConverted ? 'disabled' : ''}>${isConverted ? 'Already Converted' : 'Convert to Client'}</button>` : ''}
             </div>
+          </form>
+
+          <form id="leadFollowUpForm" style="display:grid;gap:6px;padding-top:8px;border-top:1px solid #e6eee9;">
+            <strong style="font-size:13px;">Schedule Follow-Up</strong>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+              <input name="dueAt" type="datetime-local" required style="padding:8px;border:1px solid #cfd9d3;border-radius:8px;font:inherit;" />
+              <select name="followUpOwnerId" style="padding:8px;border:1px solid #cfd9d3;border-radius:8px;font:inherit;background:#fff;">
+                ${renderAssigneeOptions(currentUserId)}
+              </select>
+            </div>
+            <input name="note" required maxlength="500" placeholder="Follow-up note (1–500 chars)" style="padding:8px;border:1px solid #cfd9d3;border-radius:8px;font:inherit;" />
+            <button type="submit" class="btn btn-sm admin-btn-outline" style="justify-self:start;">Add Follow-Up</button>
           </form>
 
           <form id="leadNoteForm" style="display:grid;gap:6px;padding-top:8px;border-top:1px solid #e6eee9;">
@@ -347,7 +391,22 @@ export function createLeadsInbox(mountEl: HTMLElement): LeadsInboxHandle {
         ` : ''}
 
         <div style="padding-top:8px;border-top:1px solid #e6eee9;display:grid;gap:6px;">
-          <strong style="font-size:13px;">Notes (${notes.length}) · Follow-ups (${followUps.length}) · Events (${events.length})</strong>
+          <strong style="font-size:13px;">Follow-Ups (${followUps.length})</strong>
+          ${followUps.length === 0
+            ? `<div style="font-size:12px;color:#5a6a62;">No follow-ups scheduled.</div>`
+            : followUps
+                .map((f) => {
+                  const due = new Date(f.dueAt);
+                  const isOverdue = !f.completedAt && due.getTime() < Date.now();
+                  const badge = f.completedAt ? 'COMPLETED' : isOverdue ? 'OVERDUE' : 'PENDING';
+                  const color = f.completedAt ? '#067647' : isOverdue ? '#b42318' : '#93370d';
+                  return `<div style="font-size:12px;padding:6px 8px;border-radius:6px;background:#f7faf8;display:flex;justify-content:space-between;gap:8px;">
+                    <span>${escapeHtml(f.note)} · <em>${escapeHtml(due.toLocaleString())}</em> · ${escapeHtml(ownerLabel(f.ownerUserId))}</span>
+                    <strong style="color:${color};font-size:11px;">${badge}</strong>
+                  </div>`;
+                })
+                .join('')}
+          <strong style="font-size:13px;margin-top:4px;">Notes (${notes.length}) · Events (${events.length})</strong>
           ${notes.map((n) => `<div style="font-size:12px;padding:6px 8px;border-radius:6px;background:#f7faf8;">${escapeHtml(n.body)}</div>`).join('')}
           ${events.slice(0, 6).map((ev) => `<div style="font-size:11px;color:#5a6a62;">${escapeHtml(ev.eventType)}${ev.toStage ? ` → ${escapeHtml(ev.toStage)}` : ''} · ${escapeHtml(new Date(ev.createdAt).toLocaleString())}</div>`).join('')}
         </div>
@@ -360,21 +419,26 @@ export function createLeadsInbox(mountEl: HTMLElement): LeadsInboxHandle {
       const stage = String(fd.get('stage')) as LeadStage;
       const lostReason = String(fd.get('lostReason') ?? '').trim();
       const nextAction = String(fd.get('nextAction') ?? '').trim();
+      const rawOwner = String(fd.get('ownerUserId') ?? '').trim();
+      const nextOwner = rawOwner === '' ? null : rawOwner;
       if (stage === 'LOST' && !lostReason) {
         showToast('Lost reason is required when marking a lead as Lost.');
         return;
       }
       try {
+        const patchBody: Record<string, unknown> = {
+          expectedVersion: lead.version,
+          stage,
+          ...(lostReason ? { lostReason } : {}),
+          nextAction: nextAction || null,
+          markFirstHumanReply: stage !== 'NEW',
+        };
+        if (nextOwner !== lead.ownerUserId) {
+          patchBody.ownerUserId = nextOwner;
+        }
         await apiRequest(`/admin/leads/${encodeURIComponent(lead.id)}`, {
           method: 'PATCH',
-          body: {
-            expectedVersion: lead.version,
-            stage,
-            ...(lostReason ? { lostReason } : {}),
-            nextAction: nextAction || null,
-            ownerUserId: fd.get('assignToMe') === 'on' ? currentUserId : lead.ownerUserId,
-            markFirstHumanReply: stage !== 'NEW',
-          },
+          body: patchBody,
         });
         showToast('Lead updated.');
         await Promise.all([loadDetail(lead.id), loadLeads(true), loadMetrics()]);
@@ -400,6 +464,36 @@ export function createLeadsInbox(mountEl: HTMLElement): LeadsInboxHandle {
       } catch (err) {
         btn.disabled = false;
         showToast(err instanceof ApiError ? err.message : 'Unable to convert lead.');
+      }
+    });
+
+    panel.querySelector<HTMLFormElement>('#leadFollowUpForm')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const form = e.currentTarget as HTMLFormElement;
+      const submitBtn = form.querySelector<HTMLButtonElement>('button[type="submit"]');
+      const fd = new FormData(form);
+      const rawDue = String(fd.get('dueAt') ?? '').trim();
+      const note = String(fd.get('note') ?? '').trim();
+      const ownerId = String(fd.get('followUpOwnerId') ?? '').trim();
+      if (!rawDue || !note) return;
+      if (submitBtn) submitBtn.disabled = true;
+      try {
+        await apiRequest(`/admin/leads/${encodeURIComponent(lead.id)}/follow-ups`, {
+          method: 'POST',
+          body: {
+            dueAt: new Date(rawDue).toISOString(),
+            note,
+            ...(ownerId ? { ownerUserId: ownerId } : {}),
+          },
+        });
+        form.reset();
+        showToast('Follow-up scheduled.');
+        await Promise.all([loadDetail(lead.id), loadLeads(true)]);
+      } catch (err) {
+        // Retain form contents on error (NEW-04).
+        showToast(err instanceof ApiError ? err.message : 'Unable to create follow-up.');
+      } finally {
+        if (submitBtn) submitBtn.disabled = false;
       }
     });
 
@@ -502,13 +596,23 @@ export function createLeadsInbox(mountEl: HTMLElement): LeadsInboxHandle {
     }
   }
 
+  async function loadAssignees(): Promise<void> {
+    try {
+      const res = await apiRequest<{ assignees: AssigneeOption[] }>('/admin/leads/assignees');
+      assignees = res.assignees;
+    } catch {
+      assignees = [];
+    }
+  }
+
   return {
-    open(writeAllowed: boolean, convertAllowed: boolean, userId: string): void {
+    open(writeAllowed: boolean, convertAllowed: boolean, userId: string, managerFlag = false): void {
       canWrite = writeAllowed;
       canConvert = convertAllowed;
+      isManager = managerFlag;
       currentUserId = userId;
       renderShell();
-      void Promise.all([loadMetrics(), loadLeads(true)]);
+      void Promise.all([loadAssignees(), loadMetrics(), loadLeads(true)]);
     },
   };
 }

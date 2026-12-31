@@ -40,29 +40,43 @@ export function isJobClaimable(
 }
 
 /**
- * Marks PROCESSING jobs whose lease expired after hitting max attempts as DEAD
- * so crashed final-attempt jobs surface in staff monitoring instead of staying stuck (A4.1).
+ * Pure reap-eligibility check matching the SQL predicate in reapExhaustedExpiredJobs (NEW-06).
+ * Uses the exact same effective limit: LEAST(max_attempts, workerMaxAttempts).
+ */
+export function shouldReapExpiredJob(
+  job: { status: string; attempts: number; maxAttempts: number; lockedAt: Date | null },
+  now: Date,
+  maxAttemptsLimit: number,
+  leaseSeconds: number
+): boolean {
+  if (job.status !== 'PROCESSING' || !job.lockedAt) return false;
+  if (now.getTime() - job.lockedAt.getTime() < leaseSeconds * 1000) return false;
+  const effectiveMax = Math.min(job.maxAttempts, maxAttemptsLimit);
+  return job.attempts >= effectiveMax;
+}
+
+/**
+ * Atomically marks PROCESSING jobs whose lease expired at or above LEAST(max_attempts, workerMax)
+ * as DEAD so unequal retry limits (e.g. job=3, worker=5) never leave stuck rows (NEW-06).
  */
 export async function reapExhaustedExpiredJobs(
-  prisma: PrismaClient,
+  prisma: Pick<PrismaClient, '$executeRaw'>,
   maxAttemptsLimit: number,
   leaseSeconds: number
 ): Promise<number> {
   const cutoff = new Date(Date.now() - leaseSeconds * 1000);
-  const res = await prisma.job.updateMany({
-    where: {
-      status: 'PROCESSING',
-      lockedAt: { lte: cutoff },
-      attempts: { gte: maxAttemptsLimit },
-    },
-    data: {
-      status: 'DEAD',
-      lastError: 'Lease expired after maximum attempts.',
-      lockedAt: null,
-      lockedBy: null,
-    },
-  });
-  return res.count;
+  const count = await prisma.$executeRaw`
+    UPDATE jobs
+    SET status = 'DEAD',
+        last_error = 'Lease expired after maximum attempts.',
+        locked_at = NULL,
+        locked_by = NULL,
+        updated_at = NOW()
+    WHERE status = 'PROCESSING'
+      AND locked_at <= ${cutoff}
+      AND attempts >= LEAST(max_attempts, ${maxAttemptsLimit})
+  `;
+  return Number(count);
 }
 
 /**

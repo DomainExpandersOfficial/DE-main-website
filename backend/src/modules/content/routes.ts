@@ -5,6 +5,7 @@ import { AppError } from '../../lib/errors.js';
 import type { AppEnv } from '../../lib/env.js';
 import { createAuthGuards } from '../identity/routes.js';
 import type { IdentityStore } from '../identity/types.js';
+import { buildRevisionMediaInventory } from './cloudBackup.js';
 import { inspectFileBytes } from './magicBytes.js';
 import {
   COLLECTION_KEYS,
@@ -12,6 +13,7 @@ import {
   createMediaRequestSchema,
   MAX_PRIVATE_FILE_BYTES,
   MAX_PUBLIC_IMAGE_BYTES,
+  siteContentSchema,
   stableIdSchema,
   type CollectionKey,
 } from './schema.js';
@@ -272,6 +274,48 @@ export async function registerContentRoutes(
     }
   );
 
+  // ── Atomic draft import (NEW-01: keeps published pointer untouched) ────────
+  app.post(
+    '/api/v1/admin/revisions/import',
+    {
+      preHandler: requirePermission('cms:draft'),
+      schema: { tags: ['content'], summary: 'Atomically import a validated archive as a new DRAFT revision' },
+    },
+    async (request, reply) => {
+      const importBodySchema = z.object({
+        baseRevision: z.string().min(1).nullable(),
+        content: siteContentSchema,
+        changeSummary: z.string().trim().max(240).optional(),
+      });
+      const body = importBodySchema.parse(request.body);
+      const result = await contentStore.importDraftRevision({
+        siteKey,
+        content: body.content,
+        baseRevisionId: body.baseRevision,
+        authorId: request.authUser!.id,
+        requestId: request.id,
+        changeSummary: body.changeSummary,
+      });
+
+      if (result.conflict) {
+        return reply.code(409).send({
+          error: {
+            code: 'CONFLICT',
+            message: 'Draft revision changed since preview. Reload before importing.',
+            requestId: request.id,
+          },
+          conflict: { currentRevisionId: result.currentRevisionId },
+        });
+      }
+
+      return reply.code(201).send({
+        revisionId: result.revision.id,
+        revisionNumber: result.revision.revisionNumber,
+        status: result.revision.status,
+      });
+    }
+  );
+
   // ── Atomic publish & immutable restore (admin / owner + MFA only) ──────────
   app.post(
     '/api/v1/admin/revisions/:id/publish',
@@ -473,6 +517,65 @@ export async function registerContentRoutes(
   );
 
   // ── Dry-run orphan media report (preserves all assets in recoverable revisions)
+  app.get(
+    '/api/v1/admin/revisions/:id/media-manifest',
+    {
+      preHandler: requirePermission('cms:draft'),
+      schema: { tags: ['media'], summary: 'Export cloud media recovery manifest for a revision (NEW-07)' },
+    },
+    async (request) => {
+      const { id } = z.object({ id: z.string().min(1) }).parse(request.params);
+      const { verifyStorage } = z
+        .object({ verifyStorage: z.enum(['true', 'false']).default('false') })
+        .parse(request.query);
+
+      const revision = await contentStore.getRevisionById(id);
+      if (!revision) throw new AppError(404, 'NOT_FOUND', 'Revision not found.');
+
+      const allMedia = await contentStore.listAllMedia();
+      const inventory = buildRevisionMediaInventory(revision, allMedia);
+
+      const verificationFailures: { mediaId: string; storageKey: string; reason: string }[] = [];
+      if (verifyStorage === 'true') {
+        for (const entry of inventory.cloudAssets) {
+          const obj = await storage.readObjectForInspection({
+            storageKey: entry.storageKey,
+            visibility: entry.visibility,
+          });
+          if (!obj) {
+            verificationFailures.push({
+              mediaId: entry.mediaId,
+              storageKey: entry.storageKey,
+              reason: 'object_missing_in_storage',
+            });
+            continue;
+          }
+          if (entry.sha256) {
+            const actualSha = crypto.createHash('sha256').update(obj.bytes).digest('hex');
+            if (actualSha !== entry.sha256.toLowerCase()) {
+              verificationFailures.push({
+                mediaId: entry.mediaId,
+                storageKey: entry.storageKey,
+                reason: 'checksum_mismatch',
+              });
+            }
+          }
+        }
+      }
+
+      return {
+        ...inventory,
+        status:
+          inventory.status === 'complete' && verificationFailures.length === 0
+            ? 'complete'
+            : 'incomplete',
+        storageVerified: verifyStorage === 'true',
+        verificationFailures,
+        generatedAt: new Date().toISOString(),
+      };
+    }
+  );
+
   app.get(
     '/api/v1/admin/media/orphans',
     {

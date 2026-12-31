@@ -113,6 +113,14 @@ export interface ContentStore {
     authorId: string;
     changeSummary?: string;
   }): Promise<SaveConflictResult | SaveSuccessResult>;
+  importDraftRevision(input: {
+    siteKey: string;
+    content: SiteContent;
+    baseRevisionId: string | null;
+    authorId: string;
+    requestId: string;
+    changeSummary?: string;
+  }): Promise<SaveConflictResult | SaveSuccessResult>;
   publishRevision(input: {
     siteKey: string;
     revisionId: string;

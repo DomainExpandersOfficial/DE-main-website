@@ -2,7 +2,6 @@ import {
   fetchAdminDraftSite,
   getDefaultCmsState,
   resetCmsState,
-  saveCmsState,
   type CmsState,
 } from './data/cmsStore';
 import {
@@ -18,6 +17,13 @@ import {
 import { createLeadsInbox, type LeadsInboxHandle } from './features/leads';
 import type { ServiceItem } from './types';
 import { ApiError, apiRequest, setUnauthorizedHandler } from './utils/api';
+import {
+  parseAndValidateImportArchive,
+  TabEditTracker,
+  threeWayMergeCollection,
+  type GenericItem,
+  type MergeConflict,
+} from './utils/editorialIntegrity';
 import { blobToBase64, sha256BlobHex, uploadPublicImage } from './utils/media';
 import { escapeHtml, showToast } from './utils/ui';
 
@@ -44,23 +50,32 @@ const TAB_META: Record<TabKey, { title: string; eyebrow: string; addLabel: strin
 let state: CmsState = getDefaultCmsState();
 let activeTab: TabKey = 'services';
 let dirty = false;
-const dirtyTabs = new Set<TabKey>();
+const editTracker = new TabEditTracker();
+const tabBaseline = new Map<TabKey, GenericItem[]>();
+let savingInFlight = false;
 let draftLoading = false;
 let draftLoadFailed = false;
 let draftLoadedForUserId: string | null = null;
 let activeRevisionId: string | null = null;
 
+function captureBaselinesFromState(src: CmsState): void {
+  (Object.keys(TAB_META) as TabKey[]).forEach((key) => {
+    tabBaseline.set(key, structuredClone(src[key]) as unknown as GenericItem[]);
+  });
+}
+
 function markTabDirty(tab: TabKey = activeTab): void {
-  dirtyTabs.add(tab);
-  dirty = dirtyTabs.size > 0;
-  setStatus(`Unsaved (${dirtyTabs.size} tab${dirtyTabs.size === 1 ? '' : 's'})`, true);
+  editTracker.markEdited(tab);
+  dirty = editTracker.dirtyCount() > 0;
+  setStatus(`Unsaved (${editTracker.dirtyCount()} tab${editTracker.dirtyCount() === 1 ? '' : 's'})`, true);
   syncActionButtons();
 }
 
-function clearTabDirty(tab: TabKey): void {
-  dirtyTabs.delete(tab);
-  dirty = dirtyTabs.size > 0;
+function clearTabDirty(tab: TabKey, submittedVersion: number): boolean {
+  const cleared = editTracker.markSaveSucceeded(tab, submittedVersion);
+  dirty = editTracker.dirtyCount() > 0;
   syncActionButtons();
+  return cleared;
 }
 
 function setBanner(
@@ -95,21 +110,21 @@ function syncActionButtons(): void {
   const saveBtn = document.getElementById('saveAllBtn') as HTMLButtonElement | null;
   const addBtn = document.getElementById('addItemBtn') as HTMLButtonElement | null;
   const publishBtn = document.getElementById('publishDraftBtn') as HTMLButtonElement | null;
-  const locked = draftLoading || draftLoadFailed;
+  const locked = draftLoading || draftLoadFailed || savingInFlight;
 
   if (saveBtn) saveBtn.disabled = locked;
   if (addBtn) addBtn.disabled = locked;
   if (publishBtn) {
     const canPublish = Boolean(currentStaff?.permissions.includes('cms:publish'));
     publishBtn.hidden = !canPublish;
-    // Block publishing while any collection has unsaved edits (A1.8).
-    publishBtn.disabled = locked || dirtyTabs.size > 0 || !currentDraftRevisionId;
-    publishBtn.title = dirtyTabs.size > 0 ? 'Save all edited tabs before publishing.' : '';
+    // Block publishing while any collection has unsaved edits or save is in flight (NEW-02, A1.8).
+    publishBtn.disabled = locked || editTracker.dirtyCount() > 0 || !currentDraftRevisionId;
+    publishBtn.title = editTracker.dirtyCount() > 0 ? 'Save all edited tabs before publishing.' : '';
   }
 }
 
 function setStatus(text: string, isDirty = false): void {
-  dirty = isDirty || dirtyTabs.size > 0;
+  dirty = isDirty || editTracker.dirtyCount() > 0;
   const el = document.getElementById('saveStatus');
   if (!el) return;
   el.textContent = text;
@@ -741,7 +756,8 @@ function initGate(onUnlock: (user: StaffProfile) => void): void {
 async function loadServerDraft(user: StaffProfile, forceReload = false): Promise<void> {
   // Discard prior-user unsaved edits on account change (A1.4).
   if (draftLoadedForUserId && draftLoadedForUserId !== user.id) {
-    dirtyTabs.clear();
+    editTracker.resetAll();
+    tabBaseline.clear();
     dirty = false;
     currentDraftRevisionId = null;
     activeRevisionId = null;
@@ -749,10 +765,10 @@ async function loadServerDraft(user: StaffProfile, forceReload = false): Promise
   }
 
   // Keep unsaved in-memory edits on same-user reauth (A1.4).
-  if (!forceReload && draftLoadedForUserId === user.id && dirtyTabs.size > 0) {
+  if (!forceReload && draftLoadedForUserId === user.id && editTracker.dirtyCount() > 0) {
     setBanner(
       'info',
-      `Re-authenticated. Your unsaved edits (${dirtyTabs.size} tab${dirtyTabs.size === 1 ? '' : 's'}) are preserved in memory.`
+      `Re-authenticated. Your unsaved edits (${editTracker.dirtyCount()} tab${editTracker.dirtyCount() === 1 ? '' : 's'}) are preserved in memory.`
     );
     syncActionButtons();
     return;
@@ -785,8 +801,9 @@ async function loadServerDraft(user: StaffProfile, forceReload = false): Promise
       setStatus(`${pubNote} · ${revLabel}`, false);
     }
 
-    dirtyTabs.clear();
+    editTracker.resetAll();
     dirty = false;
+    captureBaselinesFromState(state);
     updateCounts();
     renderEditor();
   } catch (error) {
@@ -805,28 +822,6 @@ async function loadServerDraft(user: StaffProfile, forceReload = false): Promise
     draftLoading = false;
     syncActionButtons();
   }
-}
-
-function summarizeItemDiff(
-  localItems: ({ id: string } & Record<string, unknown>)[],
-  serverItems: ({ id: string } & Record<string, unknown>)[]
-): string[] {
-  const byId = new Map(serverItems.map((it) => [it.id, it]));
-  const changed: string[] = [];
-  for (const item of localItems) {
-    const srv = byId.get(item.id);
-    if (!srv) {
-      changed.push(`+ ${item.id} (local only)`);
-    } else if (JSON.stringify(srv) !== JSON.stringify(item)) {
-      changed.push(`~ ${item.id} (differs from server)`);
-    }
-  }
-  for (const srv of serverItems) {
-    if (!localItems.some((it) => it.id === srv.id)) {
-      changed.push(`- ${srv.id} (added on server)`);
-    }
-  }
-  return changed.slice(0, 8);
 }
 
 let initialized = false;
@@ -899,7 +894,8 @@ function startCms(user: StaffProfile): void {
       leadsInbox.open(
         currentStaff.permissions.includes('leads:write'),
         currentStaff.permissions.includes('leads:convert'),
-        currentStaff.id
+        currentStaff.id,
+        currentStaff.roles.includes('owner') || currentStaff.roles.includes('admin')
       );
     }
   });
@@ -969,9 +965,39 @@ function startCms(user: StaffProfile): void {
     }
   });
 
+function renderConflictSummary(conflicts: MergeConflict[]): string {
+  return conflicts
+    .map((c, idx) => {
+      if (c.kind === 'delete_vs_edit') {
+        return `<li style="margin-bottom:6px;">
+          <strong>${escapeHtml(c.id)}</strong> (deleted by ${c.deletedBy}, modified by ${c.deletedBy === 'local' ? 'server' : 'you'})
+          <select data-conflict-choice="${idx}" style="margin-left:6px;padding:2px 6px;">
+            <option value="keep">Keep surviving item</option>
+            <option value="delete">Confirm delete</option>
+          </select>
+        </li>`;
+      }
+      return `<li style="margin-bottom:6px;">
+        <strong>${escapeHtml(c.id)}.${escapeHtml(c.field)}</strong>
+        — Base: <code>${escapeHtml(JSON.stringify(c.baseValue))}</code>
+        | Yours: <code>${escapeHtml(JSON.stringify(c.localValue))}</code>
+        | Server: <code>${escapeHtml(JSON.stringify(c.serverValue))}</code>
+        <select data-conflict-choice="${idx}" style="margin-left:6px;padding:2px 6px;">
+          <option value="local">Use Mine</option>
+          <option value="server">Use Server</option>
+        </select>
+      </li>`;
+    })
+    .join('');
+}
+
   document.getElementById('publishDraftBtn')?.addEventListener('click', async () => {
     if (!currentStaff) return;
-    if (dirtyTabs.size > 0) {
+    if (savingInFlight) {
+      showToast('Wait for the current save to finish before publishing.');
+      return;
+    }
+    if (editTracker.dirtyCount() > 0) {
       showToast('Save all unsaved tabs before publishing.');
       return;
     }
@@ -995,7 +1021,6 @@ function startCms(user: StaffProfile): void {
       }
     } catch (error) {
       showToast(error instanceof ApiError ? error.message : 'Unable to publish draft.');
-      // On timeout/unclear outcome, refresh server pointer before allowing retry (A1.8).
       if (error instanceof ApiError && error.status === 0 && currentStaff) {
         await loadServerDraft(currentStaff, true);
       }
@@ -1005,14 +1030,17 @@ function startCms(user: StaffProfile): void {
   });
 
   document.getElementById('saveAllBtn')?.addEventListener('click', async () => {
-    if (!currentStaff || draftLoading || draftLoadFailed) return;
+    if (!currentStaff || draftLoading || draftLoadFailed || savingInFlight) return;
+    const userAtStart = currentStaff.id;
     const tabToSave = activeTab;
+    // NEW-02: Capture edit counter and copy BEFORE sending request.
+    const submittedEditVersion = editTracker.getVersion(tabToSave);
     const itemsToSave = structuredClone(state[tabToSave]);
     const saveBtn = document.getElementById('saveAllBtn') as HTMLButtonElement | null;
-    if (saveBtn) {
-      saveBtn.disabled = true;
-      saveBtn.textContent = 'Saving…';
-    }
+    savingInFlight = true;
+    syncActionButtons();
+    if (saveBtn) saveBtn.textContent = 'Saving…';
+
     try {
       const res = await apiRequest<{ revisionId: string; revisionNumber: number }>(`/admin/${tabToSave}`, {
         method: 'PUT',
@@ -1022,40 +1050,100 @@ function startCms(user: StaffProfile): void {
           changeSummary: `Saved ${tabToSave} from Admin Studio`,
         },
       });
+      // Ignore late response if account switched while request was in flight (NEW-02).
+      if (currentStaff?.id !== userAtStart) return;
+
       currentDraftRevisionId = res.revisionId;
-      clearTabDirty(tabToSave);
+      tabBaseline.set(tabToSave, structuredClone(itemsToSave) as unknown as GenericItem[]);
+      const cleared = clearTabDirty(tabToSave, submittedEditVersion);
       setBanner(null, '');
-      setStatus(`Draft saved · rev-${res.revisionNumber}`, dirtyTabs.size > 0);
-      showToast(`Saved ${TAB_META[tabToSave].title} as draft rev-${res.revisionNumber}.`);
+      if (cleared) {
+        setStatus(`Draft saved · rev-${res.revisionNumber}`, editTracker.dirtyCount() > 0);
+        showToast(`Saved ${TAB_META[tabToSave].title} as draft rev-${res.revisionNumber}.`);
+      } else {
+        // A newer edit happened while this save was in flight — keep dirty & publish disabled!
+        setStatus(`Saved earlier edit · unsaved changes remain`, true);
+        showToast(`rev-${res.revisionNumber} saved — your newer edits are still unsaved. Save again.`);
+      }
     } catch (error) {
+      if (currentStaff?.id !== userAtStart) return;
       if (error instanceof ApiError && error.status === 409) {
-        // Keep local edits intact, fetch latest working draft, and show diff options (A1.7).
+        // NEW-03: 3-way merge by stable ID (base + local + server).
         const latest = await fetchAdminDraftSite().catch(() => null);
-        const serverItems = (latest?.content?.[tabToSave] ?? []) as unknown as ({ id: string } & Record<string, unknown>)[];
-        const diffLines = summarizeItemDiff(
-          itemsToSave as unknown as ({ id: string } & Record<string, unknown>)[],
-          serverItems
-        );
-        const diffHtml = diffLines.length
-          ? `<ul style="margin:6px 0 8px 18px;padding:0;">${diffLines.map((l) => `<li>${escapeHtml(l)}</li>`).join('')}</ul>`
-          : '';
-        setBanner(
-          'conflict',
-          `<strong>Save conflict (409):</strong> Another editor updated the draft before you saved. Your local edits are still intact.${diffHtml}` +
-            `<button type="button" id="conflictReloadBtn" class="btn btn-sm admin-btn-outline" style="margin-right:8px;">Reload Server Draft</button>` +
-            `<button type="button" id="conflictReapplyBtn" class="btn btn-sm btn-primary">Reapply My Edits on Latest</button>`
-        );
-        setStatus('Conflict — review changes', true);
+        if (!latest?.content) {
+          setBanner('error', 'Save conflict (409), and the latest draft could not be loaded. Your edits remain in memory.');
+          setStatus('Conflict — retry load', true);
+          return;
+        }
+        const baseItems = tabBaseline.get(tabToSave) ?? [];
+        const localItems = structuredClone(state[tabToSave]) as unknown as GenericItem[];
+        const serverItems = latest.content[tabToSave] as unknown as GenericItem[];
+        const mergeResult = threeWayMergeCollection(baseItems, localItems, serverItems);
+
+        if (mergeResult.conflicts.length === 0) {
+          setBanner(
+            'conflict',
+            `<strong>Save conflict (409) — Clean 3-way merge available:</strong> Another editor changed different fields/records. ` +
+              `${mergeResult.autoMergedCount} independent change(s) can be preserved automatically.<br/>` +
+              `<button type="button" id="conflictAutoMergeBtn" class="btn btn-sm btn-primary" style="margin-top:8px;margin-right:8px;">Apply Merged Draft &amp; Set Latest Base</button>` +
+              `<button type="button" id="conflictReloadBtn" class="btn btn-sm admin-btn-outline" style="margin-top:8px;">Discard Mine &amp; Reload Server</button>`
+          );
+          document.getElementById('conflictAutoMergeBtn')?.addEventListener('click', () => {
+            (state as unknown as Record<TabKey, unknown>)[tabToSave] = mergeResult.merged;
+            // Refresh untouched tabs from server while preserving other dirty tabs.
+            (Object.keys(TAB_META) as TabKey[]).forEach((k) => {
+              if (k !== tabToSave && !editTracker.isDirty(k) && latest.content) {
+                (state as unknown as Record<TabKey, unknown>)[k] = structuredClone(latest.content[k]);
+                tabBaseline.set(k, structuredClone(latest.content[k]) as unknown as GenericItem[]);
+              }
+            });
+            tabBaseline.set(tabToSave, structuredClone(serverItems));
+            currentDraftRevisionId = latest.revisionId;
+            editTracker.markEdited(tabToSave);
+            renderEditor();
+            updateCounts();
+            setBanner('info', `Independent edits merged onto rev-${latest.revisionNumber ?? 'latest'}. Click <strong>Save Current Tab</strong> to persist.`);
+            setStatus('Merged — click Save', true);
+          });
+        } else {
+          setBanner(
+            'conflict',
+            `<strong>Save conflict (409) — ${mergeResult.conflicts.length} field conflict(s) require your choice:</strong>` +
+              `<ul style="margin:6px 0 8px 18px;padding:0;">${renderConflictSummary(mergeResult.conflicts)}</ul>` +
+              `<button type="button" id="conflictApplyChoicesBtn" class="btn btn-sm btn-primary" style="margin-right:8px;">Apply Choices &amp; Set Latest Base</button>` +
+              `<button type="button" id="conflictReloadBtn" class="btn btn-sm admin-btn-outline" style="margin-right:8px;">Discard Mine &amp; Reload</button>` +
+              `<button type="button" id="conflictCancelBtn" class="btn btn-sm admin-btn-outline">Cancel</button>`
+          );
+          document.getElementById('conflictApplyChoicesBtn')?.addEventListener('click', () => {
+            const nextList = structuredClone(mergeResult.merged);
+            const bannerEl = document.getElementById('adminSyncBanner');
+            mergeResult.conflicts.forEach((c, idx) => {
+              const choice = bannerEl?.querySelector<HTMLSelectElement>(`[data-conflict-choice="${idx}"]`)?.value;
+              const pos = nextList.findIndex((it) => it.id === c.id);
+              if (c.kind === 'delete_vs_edit') {
+                if (choice === 'delete' && pos >= 0) nextList.splice(pos, 1);
+                if (choice === 'keep' && pos < 0) nextList.push(structuredClone(c.survivingItem));
+              } else if (pos >= 0) {
+                nextList[pos][c.field] = structuredClone(choice === 'server' ? c.serverValue : c.localValue);
+              }
+            });
+            (state as unknown as Record<TabKey, unknown>)[tabToSave] = nextList;
+            tabBaseline.set(tabToSave, structuredClone(serverItems));
+            currentDraftRevisionId = latest.revisionId;
+            editTracker.markEdited(tabToSave);
+            renderEditor();
+            updateCounts();
+            setBanner('info', `Choices applied onto rev-${latest.revisionNumber ?? 'latest'}. Click <strong>Save Current Tab</strong> to persist.`);
+            setStatus('Resolved — click Save', true);
+          });
+          document.getElementById('conflictCancelBtn')?.addEventListener('click', () => {
+            setBanner(null, '');
+          });
+        }
         document.getElementById('conflictReloadBtn')?.addEventListener('click', () => {
           if (currentStaff) void loadServerDraft(currentStaff, true);
         });
-        document.getElementById('conflictReapplyBtn')?.addEventListener('click', () => {
-          if (!latest?.revisionId) return;
-          if (!window.confirm('Reapply your local tab changes on top of the latest server revision?')) return;
-          currentDraftRevisionId = latest.revisionId;
-          setBanner('info', `Base updated to latest draft. Click <strong>Save Current Tab</strong> to submit your edits.`);
-          setStatus('Ready to resubmit', true);
-        });
+        setStatus('Conflict — review changes', true);
         return;
       }
       const msg = error instanceof ApiError ? error.message : 'Server draft save failed.';
@@ -1063,8 +1151,36 @@ function startCms(user: StaffProfile): void {
       setStatus('Save failed (edits kept)', true);
       showToast(msg);
     } finally {
+      savingInFlight = false;
       if (saveBtn) saveBtn.textContent = 'Save Current Tab';
       syncActionButtons();
+    }
+  });
+
+  // NEW-07: Export server-verified cloud media manifest (storage keys + SHA-256, never expiring URLs).
+  document.getElementById('exportCloudManifestBtn')?.addEventListener('click', async () => {
+    if (!currentDraftRevisionId) {
+      showToast('Load or save a server revision first.');
+      return;
+    }
+    try {
+      const manifest = await apiRequest<{ status: string; counts: { cloudAssets: number; missingAssets: number }; verificationFailures: unknown[] }>(
+        `/admin/revisions/${encodeURIComponent(currentDraftRevisionId)}/media-manifest?verifyStorage=true`
+      );
+      const blob = new Blob([JSON.stringify(manifest, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `domain-expanders-cloud-manifest-${new Date().toISOString().slice(0, 10)}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      showToast(
+        manifest.status === 'complete'
+          ? `Cloud manifest verified (${manifest.counts.cloudAssets} asset(s)).`
+          : `Cloud manifest INCOMPLETE (${manifest.counts.missingAssets} missing, ${manifest.verificationFailures.length} failed verification).`
+      );
+    } catch (err) {
+      showToast(err instanceof ApiError ? err.message : 'Unable to export cloud media manifest.');
     }
   });
 
@@ -1079,28 +1195,66 @@ function startCms(user: StaffProfile): void {
     showToast('Exported CMS JSON backup.');
   });
 
+  // NEW-01: Version-aware archive import with validation, preview, and atomic draft creation.
   document.getElementById('importJsonInput')?.addEventListener('change', async (e) => {
-    const file = (e.target as HTMLInputElement).files?.[0];
+    const inputEl = e.target as HTMLInputElement;
+    const file = inputEl.files?.[0];
     if (!file) return;
     try {
-      const parsed = JSON.parse(await file.text()) as Partial<CmsState>;
-      const defaults = getDefaultCmsState();
-      state = saveCmsState({
-        services: Array.isArray(parsed.services) ? parsed.services : defaults.services,
-        projects: Array.isArray(parsed.projects) ? parsed.projects : defaults.projects,
-        pipeline: Array.isArray(parsed.pipeline) ? parsed.pipeline : defaults.pipeline,
-        team: Array.isArray(parsed.team) ? parsed.team : defaults.team,
-        testimonials: Array.isArray(parsed.testimonials) ? parsed.testimonials : defaults.testimonials,
-        faqs: Array.isArray(parsed.faqs) ? parsed.faqs : defaults.faqs,
-        advisorKb: Array.isArray(parsed.advisorKb) ? parsed.advisorKb : defaults.advisorKb,
-        updatedAt: new Date().toISOString(),
+      const rawText = await file.text();
+      const result = await parseAndValidateImportArchive(rawText, state);
+      if (!result.ok) {
+        setBanner(
+          'error',
+          `<strong>${escapeHtml(result.error)}</strong>` +
+            `<ul style="margin:6px 0 0 18px;padding:0;">${result.details.slice(0, 8).map((d) => `<li>${escapeHtml(d)}</li>`).join('')}</ul>`
+        );
+        showToast(result.error);
+        return;
+      }
+
+      const { diff, content, format } = result;
+      setBanner(
+        'info',
+        `<strong>Archive validated (${format.toUpperCase()}):</strong> ` +
+          `${diff.addedIds.length} added, ${diff.changedIds.length} changed, ${diff.removedIds.length} removed, ${diff.photosCount} photo(s) checksum-verified.<br/>` +
+          `<button type="button" id="confirmImportDraftBtn" class="btn btn-sm btn-primary" style="margin-top:8px;margin-right:8px;">Import as Draft Revision</button>` +
+          `<button type="button" id="cancelImportDraftBtn" class="btn btn-sm admin-btn-outline" style="margin-top:8px;">Cancel</button>`
+      );
+
+      document.getElementById('cancelImportDraftBtn')?.addEventListener('click', () => {
+        setBanner(null, '');
       });
-      renderEditor();
-      updateCounts();
-      setStatus('Imported & saved', false);
-      showToast('Imported CMS JSON successfully.');
+
+      document.getElementById('confirmImportDraftBtn')?.addEventListener('click', async () => {
+        if (!currentStaff) return;
+        const btn = document.getElementById('confirmImportDraftBtn') as HTMLButtonElement | null;
+        if (btn) btn.disabled = true;
+        try {
+          const imported = await apiRequest<{ revisionId: string; revisionNumber: number }>(
+            '/admin/revisions/import',
+            {
+              method: 'POST',
+              body: {
+                baseRevision: currentDraftRevisionId,
+                content,
+                changeSummary: `Imported ${format} backup archive`,
+              },
+            }
+          );
+          await loadServerDraft(currentStaff, true);
+          showToast(`Imported as draft rev-${imported.revisionNumber}. Published site unchanged.`);
+        } catch (err) {
+          const msg = err instanceof ApiError ? err.message : 'Draft import failed. Previous draft unchanged.';
+          setBanner('error', escapeHtml(msg));
+          showToast(msg);
+          if (btn) btn.disabled = false;
+        }
+      });
     } catch {
-      showToast('Invalid JSON file. Please check the format.');
+      showToast('Could not read the selected archive file.');
+    } finally {
+      inputEl.value = '';
     }
   });
 

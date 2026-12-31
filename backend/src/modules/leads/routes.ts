@@ -141,6 +141,19 @@ export async function registerLeadsRoutes(
     }
   );
 
+  // NEW-05: Eligible active staff directory (excludes clients, inactive staff, and emails).
+  app.get(
+    '/api/v1/admin/leads/assignees',
+    {
+      preHandler: requirePermission('leads:read'),
+      schema: { tags: ['leads'], summary: 'List active eligible staff assignees (NEW-05)' },
+    },
+    async () => {
+      const assignees = await listEligibleAssignees();
+      return { assignees };
+    }
+  );
+
   app.get(
     '/api/v1/admin/leads/metrics',
     {
@@ -161,6 +174,31 @@ export async function registerLeadsRoutes(
       });
     }
   );
+
+  const ELIGIBLE_ASSIGNEE_ROLES = new Set(['owner', 'admin', 'sales']);
+
+  async function listEligibleAssignees() {
+    const users = await identityStore.listUsers();
+    return users
+      .filter((u) => u.status === 'ACTIVE' && u.roles.some((r) => ELIGIBLE_ASSIGNEE_ROLES.has(r)))
+      .map((u) => ({ id: u.id, displayName: u.displayName, roles: u.roles }));
+  }
+
+  async function assertEligibleAssignee(userId: string): Promise<void> {
+    const target = await identityStore.findUserById(userId);
+    if (
+      !target ||
+      target.status !== 'ACTIVE' ||
+      !target.roles.some((r) => ELIGIBLE_ASSIGNEE_ROLES.has(r))
+    ) {
+      throw new AppError(
+        422,
+        'VALIDATION_ERROR',
+        'Selected owner must be an active sales, admin, or owner staff account.',
+        { ownerUserId: ['Invalid or ineligible staff member.'] }
+      );
+    }
+  }
 
   async function ensureLeadScope(leadId: string, user: { id: string; roles: string[] }): Promise<void> {
     const isPrivileged = user.roles.includes('owner') || user.roles.includes('admin');
@@ -203,6 +241,15 @@ export async function registerLeadsRoutes(
       const { id } = z.object({ id: z.string().min(1) }).parse(request.params);
       await ensureLeadScope(id, request.authUser!);
       const body = updateLeadSchema.parse(request.body);
+
+      if (body.ownerUserId !== undefined && body.ownerUserId !== null) {
+        const user = request.authUser!;
+        const isManager = user.roles.includes('owner') || user.roles.includes('admin');
+        if (!isManager && body.ownerUserId !== user.id) {
+          throw new AppError(403, 'FORBIDDEN', 'Only managers can assign leads to another employee.');
+        }
+        await assertEligibleAssignee(body.ownerUserId);
+      }
 
       const result = await leadsStore.updateLead({
         leadId: id,
@@ -261,9 +308,11 @@ export async function registerLeadsRoutes(
       const { id } = z.object({ id: z.string().min(1) }).parse(request.params);
       await ensureLeadScope(id, request.authUser!);
       const body = addFollowUpSchema.parse(request.body);
+      const targetOwner = body.ownerUserId ?? request.authUser!.id;
+      await assertEligibleAssignee(targetOwner);
       const followUp = await leadsStore.addFollowUp({
         leadId: id,
-        ownerUserId: body.ownerUserId ?? request.authUser!.id,
+        ownerUserId: targetOwner,
         dueAt: new Date(body.dueAt),
         note: body.note,
       });

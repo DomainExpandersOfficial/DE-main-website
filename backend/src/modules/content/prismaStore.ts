@@ -244,6 +244,62 @@ export function createPrismaContentStore(prisma: PrismaClient): ContentStore {
       });
     },
 
+    async importDraftRevision(input) {
+      return prisma.$transaction(async (tx) => {
+        const ptr = await tx.sitePointer.findUnique({
+          where: { siteKey: input.siteKey },
+          include: { draftRevision: true, activeRevision: true },
+        });
+        const base = ptr?.draftRevision ?? ptr?.activeRevision ?? null;
+        const currentId = base?.id ?? null;
+
+        if (currentId !== input.baseRevisionId) {
+          return {
+            conflict: true as const,
+            currentRevisionId: currentId,
+            currentItem: base ? base.contentJson : null,
+          };
+        }
+
+        const last = await tx.siteRevision.findFirst({
+          where: { siteKey: input.siteKey },
+          orderBy: { revisionNumber: 'desc' },
+        });
+        // Always creates a DRAFT revision — never modifies activeRevisionId (NEW-01).
+        const created = await tx.siteRevision.create({
+          data: {
+            siteKey: input.siteKey,
+            revisionNumber: (last?.revisionNumber ?? 0) + 1,
+            parentRevisionId: currentId,
+            status: 'DRAFT',
+            contentJson: input.content as unknown as Prisma.InputJsonValue,
+            changeSummary: input.changeSummary ?? 'Imported backup archive as draft',
+            authorId: input.authorId,
+          },
+        });
+
+        await tx.sitePointer.upsert({
+          where: { siteKey: input.siteKey },
+          update: { draftRevisionId: created.id },
+          create: { siteKey: input.siteKey, draftRevisionId: created.id },
+        });
+
+        await tx.auditEvent.create({
+          data: {
+            actorUserId: input.authorId,
+            action: 'cms.import_draft',
+            targetType: 'site_revision',
+            targetId: created.id,
+            outcome: 'SUCCESS',
+            requestId: input.requestId,
+            metadataJson: { revisionNumber: created.revisionNumber },
+          },
+        });
+
+        return { conflict: false as const, revision: mapRevision(created) };
+      });
+    },
+
     async publishRevision(input): Promise<RevisionRecord | null> {
       return prisma.$transaction(async (tx) => {
         const target = await tx.siteRevision.findFirst({

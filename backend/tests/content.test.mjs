@@ -184,6 +184,18 @@ function createMemoryContentStore(initialContent) {
       draftId = id;
       return { conflict: false, revision: rev };
     },
+    async importDraftRevision(input) {
+      const currentId = draftId ?? activeId;
+      if (currentId !== input.baseRevisionId) {
+        return { conflict: true, currentRevisionId: currentId, currentItem: null };
+      }
+      seq += 1;
+      const id = `rev-${seq}`;
+      const rev = { id, siteKey: input.siteKey, revisionNumber: seq, parentRevisionId: currentId, status: 'DRAFT', content: structuredClone(input.content), changeSummary: input.changeSummary ?? null, authorId: input.authorId, approvedById: null, approvedAt: null, createdAt: new Date() };
+      revisions.set(id, rev);
+      draftId = id;
+      return { conflict: false, revision: rev };
+    },
     async publishRevision(input) {
       const target = revisions.get(input.revisionId);
       if (!target) return null;
@@ -389,6 +401,26 @@ test('2B–2D: conflicting drafts return 409; publish requires admin+MFA; restor
     assert.equal(restore.statusCode, 200);
     assert.equal(restore.json().revisionNumber, 3);
     assert.equal((await app.inject({ method: 'GET', url: '/api/v1/site' })).json().services[0].title, 'INITIAL TITLE');
+
+    // NEW-01: Atomic draft import creates DRAFT rev-4 and leaves published site untouched
+    const importedContent = sampleContent('IMPORTED EDIT TWO');
+    const badImport = await app.inject({
+      method: 'POST',
+      url: '/api/v1/admin/revisions/import',
+      headers: { cookie: cookieHeader(ed1), 'x-csrf-token': ed1.de_csrf },
+      payload: { baseRevision: 'rev-1', content: importedContent },
+    });
+    assert.equal(badImport.statusCode, 409);
+
+    const okImport = await app.inject({
+      method: 'POST',
+      url: '/api/v1/admin/revisions/import',
+      headers: { cookie: cookieHeader(ed1), 'x-csrf-token': ed1.de_csrf },
+      payload: { baseRevision: restore.json().revisionId, content: importedContent },
+    });
+    assert.equal(okImport.statusCode, 201);
+    assert.equal(okImport.json().status, 'DRAFT');
+    assert.equal((await app.inject({ method: 'GET', url: '/api/v1/site' })).json().services[0].title, 'INITIAL TITLE');
   } finally {
     await app.close();
   }
@@ -490,6 +522,33 @@ test('2I: magic-byte inspection rejects spoofed files, accepts valid PNG, and ga
     const staffUrl = await app.inject({ method: 'GET', url: `/api/v1/media/${req2.json().mediaId}/url`, headers: { cookie: cookieHeader(ed1) } });
     assert.equal(staffUrl.statusCode, 200);
     assert.match(staffUrl.json().url, /^https:\/\/private\.test\//);
+
+    // NEW-07: Cloud media manifest verifies present object, flags missing/deleted object as incomplete
+    const teamWithCloud = { ...sampleContent().team[0], mediaId: req2.json().mediaId };
+    const saved = await app.inject({
+      method: 'PATCH',
+      url: '/api/v1/admin/team/team-harsh',
+      headers: { cookie: cookieHeader(ed1), 'x-csrf-token': ed1.de_csrf },
+      payload: { baseRevision: 'rev-1', data: teamWithCloud },
+    });
+    assert.equal(saved.statusCode, 200);
+    const revId = saved.json().revisionId;
+
+    const manClient = await app.inject({ method: 'GET', url: `/api/v1/admin/revisions/${revId}/media-manifest`, headers: { cookie: cookieHeader(client) } });
+    assert.equal(manClient.statusCode, 403);
+
+    const manOk = await app.inject({ method: 'GET', url: `/api/v1/admin/revisions/${revId}/media-manifest?verifyStorage=true`, headers: { cookie: cookieHeader(ed1) } });
+    assert.equal(manOk.statusCode, 200);
+    assert.equal(manOk.json().status, 'complete');
+    assert.equal(manOk.json().cloudAssets.length, 1);
+    assert.equal(manOk.json().cloudAssets[0].storageKey, privKey);
+    assert.equal(manOk.json().verificationFailures.length, 0);
+
+    // Simulate deleted object in bucket -> status becomes incomplete!
+    storage.objects.delete(privKey);
+    const manMissing = await app.inject({ method: 'GET', url: `/api/v1/admin/revisions/${revId}/media-manifest?verifyStorage=true`, headers: { cookie: cookieHeader(ed1) } });
+    assert.equal(manMissing.json().status, 'incomplete');
+    assert.equal(manMissing.json().verificationFailures[0].reason, 'object_missing_in_storage');
   } finally {
     await app.close();
   }

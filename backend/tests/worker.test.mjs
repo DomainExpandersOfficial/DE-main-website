@@ -5,6 +5,7 @@ import {
   isJobClaimable,
   reapExhaustedExpiredJobs,
   runCachePurge,
+  shouldReapExpiredJob,
 } from '../dist/modules/jobs/queue.js';
 
 test('A4.1 / BUG-06: expired PROCESSING lease is reclaimable; active lease and exhausted jobs are not', () => {
@@ -69,25 +70,45 @@ test('A4.2 / BUG-06: late completion from a zombie worker is rejected when owner
   assert.equal(row.status, 'SUCCEEDED');
 });
 
-test('A4.1 / BUG-06: reapExhaustedExpiredJobs moves final-attempt crashed jobs to DEAD', async () => {
-  let capturedWhere = null;
-  let capturedData = null;
+test('NEW-06: unequal retry limits (3/5, 5/3, 5/5) share one effective LEAST(max_attempts, workerMax) rule', async () => {
+  const now = new Date('2027-01-01T12:00:00.000Z');
+  const expired = new Date(now.getTime() - 90_000);
+  const active = new Date(now.getTime() - 10_000);
+
+  // job=3, worker=5, crashed on attempt 3 -> NOT claimable, MUST reap to DEAD!
+  const job3of5 = { status: 'PROCESSING', attempts: 3, maxAttempts: 3, availableAt: now, lockedAt: expired };
+  assert.equal(isJobClaimable(job3of5, now, 5, 60), false);
+  assert.equal(shouldReapExpiredJob(job3of5, now, 5, 60), true);
+
+  // job=5, worker=3, crashed on attempt 3 -> NOT claimable, MUST reap to DEAD!
+  const job5withW3 = { status: 'PROCESSING', attempts: 3, maxAttempts: 5, availableAt: now, lockedAt: expired };
+  assert.equal(isJobClaimable(job5withW3, now, 3, 60), false);
+  assert.equal(shouldReapExpiredJob(job5withW3, now, 3, 60), true);
+
+  // job=5, worker=5, crashed on attempt 3 -> claimable, MUST NOT reap!
+  const job5of5Mid = { status: 'PROCESSING', attempts: 3, maxAttempts: 5, availableAt: now, lockedAt: expired };
+  assert.equal(isJobClaimable(job5of5Mid, now, 5, 60), true);
+  assert.equal(shouldReapExpiredJob(job5of5Mid, now, 5, 60), false);
+
+  // Active lease stays untouched even at attempt limit
+  assert.equal(shouldReapExpiredJob({ ...job3of5, lockedAt: active }, now, 5, 60), false);
+
+  // Verify SQL query uses LEAST(max_attempts, workerMax)
+  let capturedSql = '';
+  let capturedParams = [];
   const fakePrisma = {
-    job: {
-      async updateMany({ where, data }) {
-        capturedWhere = where;
-        capturedData = data;
-        return { count: 2 };
-      },
+    async $executeRaw(strings, ...values) {
+      capturedSql = strings.join('?');
+      capturedParams = values;
+      return 1;
     },
   };
   const count = await reapExhaustedExpiredJobs(fakePrisma, 5, 60);
-  assert.equal(count, 2);
-  assert.equal(capturedWhere.status, 'PROCESSING');
-  assert.deepEqual(capturedWhere.attempts, { gte: 5 });
-  assert.equal(capturedData.status, 'DEAD');
-  assert.equal(capturedData.lockedAt, null);
-  assert.equal(capturedData.lockedBy, null);
+  assert.equal(count, 1);
+  assert.match(capturedSql, /LEAST\(max_attempts,/i);
+  assert.match(capturedSql, /status = 'PROCESSING'/i);
+  assert.match(capturedSql, /status = 'DEAD'/i);
+  assert.equal(capturedParams[1], 5);
 });
 
 test('A4.4 / BUG-08: runCachePurge verifies HTTP response and classifies retryable vs permanent failures', async () => {

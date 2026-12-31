@@ -12,6 +12,8 @@ function createMemoryIdentityStore() {
     ['u-sales', { id: 'u-sales', authProviderSub: 'sub-sales', email: 'sales@de.test', displayName: 'Sales', status: 'ACTIVE', mfaEnabled: false, sessionVersion: 1, roles: ['sales'], orgIds: [], assignedProjectIds: [] }],
     ['u-sales2', { id: 'u-sales2', authProviderSub: 'sub-sales2', email: 'sales2@de.test', displayName: 'Sales 2', status: 'ACTIVE', mfaEnabled: false, sessionVersion: 1, roles: ['sales'], orgIds: [], assignedProjectIds: [] }],
     ['u-editor', { id: 'u-editor', authProviderSub: 'sub-editor', email: 'editor@de.test', displayName: 'Editor', status: 'ACTIVE', mfaEnabled: false, sessionVersion: 1, roles: ['editor'], orgIds: [], assignedProjectIds: [] }],
+    ['u-client', { id: 'u-client', authProviderSub: 'sub-client', email: 'client@de.test', displayName: 'Client', status: 'ACTIVE', mfaEnabled: false, sessionVersion: 1, roles: ['client'], orgIds: ['org-1'], assignedProjectIds: [] }],
+    ['u-suspended', { id: 'u-suspended', authProviderSub: 'sub-susp', email: 'susp@de.test', displayName: 'Suspended Sales', status: 'SUSPENDED', mfaEnabled: false, sessionVersion: 1, roles: ['sales'], orgIds: [], assignedProjectIds: [] }],
   ]);
   const sessions = new Map();
   return {
@@ -195,6 +197,7 @@ function cookieHeader(c) {
 
 function makeVerifier() {
   const map = new Map([
+    ['tok-owner-valid', { sub: 'sub-owner', email: 'owner@de.test', mfaVerified: true }],
     ['tok-sales-valid', { sub: 'sub-sales', email: 'sales@de.test', mfaVerified: false }],
     ['tok-sales2-valid', { sub: 'sub-sales2', email: 'sales2@de.test', mfaVerified: false }],
     ['tok-editor-valid', { sub: 'sub-editor', email: 'editor@de.test', mfaVerified: false }],
@@ -312,6 +315,7 @@ test('3E–3G: CRM version check, LOST reason required, meeting reschedule cance
     });
     const lead = Array.from(leadsStore.leads.values())[0];
 
+    const owner = parseCookies(await app.inject({ method: 'POST', url: '/api/v1/auth/session', payload: { idToken: 'tok-owner-valid' } }));
     const sales = parseCookies(await app.inject({ method: 'POST', url: '/api/v1/auth/session', payload: { idToken: 'tok-sales-valid' } }));
     const sales2 = parseCookies(await app.inject({ method: 'POST', url: '/api/v1/auth/session', payload: { idToken: 'tok-sales2-valid' } }));
     const editor = parseCookies(await app.inject({ method: 'POST', url: '/api/v1/auth/session', payload: { idToken: 'tok-editor-valid' } }));
@@ -361,17 +365,39 @@ test('3E–3G: CRM version check, LOST reason required, meeting reschedule cance
     });
     assert.equal(patchDenied.statusCode, 403);
 
-    // Schedule meeting twice -> first reminder cancelled (DEAD), second PENDING
+    // NEW-05: Eligible assignees directory excludes client, editor, suspended staff & emails
+    const assigneesRes = await app.inject({ method: 'GET', url: '/api/v1/admin/leads/assignees', headers: { cookie: cookieHeader(owner) } });
+    assert.equal(assigneesRes.statusCode, 200);
+    const ids = assigneesRes.json().assignees.map((a) => a.id);
+    assert.deepEqual(ids.sort(), ['u-owner', 'u-sales', 'u-sales2']);
+    assert.equal(assigneesRes.json().assignees[0].email, undefined);
+
+    // Assigning to client or suspended user -> 422; sales reassigning to colleague -> 403
+    assert.equal((await app.inject({ method: 'PATCH', url: `/api/v1/admin/leads/${lead.id}`, headers: { cookie: cookieHeader(owner), 'x-csrf-token': owner.de_csrf }, payload: { expectedVersion: 2, ownerUserId: 'u-client' } })).statusCode, 422);
+    assert.equal((await app.inject({ method: 'PATCH', url: `/api/v1/admin/leads/${lead.id}`, headers: { cookie: cookieHeader(owner), 'x-csrf-token': owner.de_csrf }, payload: { expectedVersion: 2, ownerUserId: 'u-suspended' } })).statusCode, 422);
+    assert.equal((await app.inject({ method: 'PATCH', url: `/api/v1/admin/leads/${lead.id}`, headers: { cookie: cookieHeader(sales), 'x-csrf-token': sales.de_csrf }, payload: { expectedVersion: 2, ownerUserId: 'u-sales2' } })).statusCode, 403);
+
+    // Owner reassigns from u-sales -> u-sales2; u-sales loses access, u-sales2 gains access
+    const reassigned = await app.inject({ method: 'PATCH', url: `/api/v1/admin/leads/${lead.id}`, headers: { cookie: cookieHeader(owner), 'x-csrf-token': owner.de_csrf }, payload: { expectedVersion: 2, ownerUserId: 'u-sales2' } });
+    assert.equal(reassigned.statusCode, 200);
+    assert.equal((await app.inject({ method: 'GET', url: `/api/v1/admin/leads/${lead.id}`, headers: { cookie: cookieHeader(sales) } })).statusCode, 403);
+    assert.equal((await app.inject({ method: 'GET', url: `/api/v1/admin/leads/${lead.id}`, headers: { cookie: cookieHeader(sales2) } })).statusCode, 200);
+
+    // NEW-04: Follow-up creation rejects client owner (422), succeeds for eligible staff (201)
+    assert.equal((await app.inject({ method: 'POST', url: `/api/v1/admin/leads/${lead.id}/follow-ups`, headers: { cookie: cookieHeader(owner), 'x-csrf-token': owner.de_csrf }, payload: { dueAt: '2027-02-05T10:00:00.000Z', note: 'Call back', ownerUserId: 'u-client' } })).statusCode, 422);
+    assert.equal((await app.inject({ method: 'POST', url: `/api/v1/admin/leads/${lead.id}/follow-ups`, headers: { cookie: cookieHeader(sales2), 'x-csrf-token': sales2.de_csrf }, payload: { dueAt: '2027-02-05T10:00:00.000Z', note: 'Send proposal deck', ownerUserId: 'u-sales2' } })).statusCode, 201);
+
+    // Schedule meeting twice (by current owner sales2) -> first reminder cancelled (DEAD), second PENDING
     await app.inject({
       method: 'POST',
       url: `/api/v1/admin/leads/${lead.id}/meeting`,
-      headers: { cookie: cookieHeader(sales), 'x-csrf-token': sales.de_csrf },
+      headers: { cookie: cookieHeader(sales2), 'x-csrf-token': sales2.de_csrf },
       payload: { meetingAt: '2027-02-01T10:00:00.000Z', timezone: 'Asia/Kolkata' },
     });
     await app.inject({
       method: 'POST',
       url: `/api/v1/admin/leads/${lead.id}/meeting`,
-      headers: { cookie: cookieHeader(sales), 'x-csrf-token': sales.de_csrf },
+      headers: { cookie: cookieHeader(sales2), 'x-csrf-token': sales2.de_csrf },
       payload: { meetingAt: '2027-02-02T11:00:00.000Z', timezone: 'Asia/Kolkata' },
     });
     const reminders = leadsStore.jobs.filter((j) => j.type === 'leads.meeting_reminder');
@@ -379,16 +405,16 @@ test('3E–3G: CRM version check, LOST reason required, meeting reschedule cance
     assert.equal(reminders[0].status, 'DEAD');
     assert.equal(reminders[1].status, 'PENDING');
 
-    // Convert twice -> 1 org + 1 brief
+    // Convert twice (by current owner sales2) -> 1 org + 1 brief
     const conv1 = await app.inject({
       method: 'POST',
       url: `/api/v1/admin/leads/${lead.id}/convert`,
-      headers: { cookie: cookieHeader(sales), 'x-csrf-token': sales.de_csrf },
+      headers: { cookie: cookieHeader(sales2), 'x-csrf-token': sales2.de_csrf },
     });
     const conv2 = await app.inject({
       method: 'POST',
       url: `/api/v1/admin/leads/${lead.id}/convert`,
-      headers: { cookie: cookieHeader(sales), 'x-csrf-token': sales.de_csrf },
+      headers: { cookie: cookieHeader(sales2), 'x-csrf-token': sales2.de_csrf },
     });
     assert.equal(conv1.statusCode, 200);
     assert.equal(conv1.json().alreadyConverted, false);

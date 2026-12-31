@@ -8,6 +8,7 @@ import {
 import {
   clearAllTeamPhotos,
   deleteTeamPhoto,
+  exportAllPhotos,
   getTeamPhoto,
   loadTeamPhotoWithFallback,
   projectPhotoKey,
@@ -16,6 +17,7 @@ import {
   teamPhotoKey,
 } from './data/imageStore';
 import type { ServiceItem } from './types';
+import { ApiError, apiRequest, setUnauthorizedHandler } from './utils/api';
 import { escapeHtml, showToast } from './utils/ui';
 
 type TabKey =
@@ -461,6 +463,7 @@ function addNewItem(): void {
     });
   } else if (activeTab === 'pipeline') {
     state.pipeline.push({
+      id: `stage-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       number: n,
       code: `PHASE_${n}_NEW`,
       phase: 'STAGE',
@@ -483,120 +486,169 @@ function addNewItem(): void {
   } else if (activeTab === 'testimonials') {
     state.testimonials.push({ id: `rev-${Date.now()}`, author: 'Client Name', initials: 'CN', company: 'Company', rating: 5, note: 'Verified client review quote.' });
   } else if (activeTab === 'faqs') {
-    state.faqs.push({ question: 'New question?', answer: 'Answer goes here.', category: 'GENERAL', highlight: 'INFO' });
+    state.faqs.push({ id: `faq-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, question: 'New question?', answer: 'Answer goes here.', category: 'GENERAL', highlight: 'INFO' });
   } else if (activeTab === 'advisorKb') {
-    state.advisorKb.push({ keys: ['keyword'], tag: 'INFO', answer: 'Advisor response text.', ctaText: 'Learn more →', ctaHref: 'services.html' });
+    state.advisorKb.push({ id: `kb-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, keys: ['keyword'], tag: 'INFO', answer: 'Advisor response text.', ctaText: 'Learn more →', ctaHref: 'services.html' });
   }
   renderEditor();
   updateCounts();
   setStatus('Unsaved changes', true);
 }
 
-const PASS_HASH_KEY = 'de_admin_pass_hash_v1';
-const SESSION_KEY = 'de_admin_unlocked_v1';
-
-async function sha256(text: string): Promise<string> {
-  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
-  return Array.from(new Uint8Array(buf))
-    .map((b) => b.toString(16).padStart(2, '0'))
-    .join('');
+interface StaffProfile {
+  id: string;
+  email: string;
+  displayName: string;
+  status: 'INVITED' | 'ACTIVE' | 'SUSPENDED';
+  mfaEnabled: boolean;
+  roles: string[];
+  permissions: string[];
 }
 
-function initGate(onUnlock: () => void): void {
+interface MeResponse {
+  user: StaffProfile;
+  expiresAt: string;
+}
+
+let currentStaff: StaffProfile | null = null;
+let currentDraftRevisionId: string | null = null;
+
+function renderStaffBadge(user: StaffProfile | null): void {
+  const pill = document.getElementById('staffIdentityPill');
+  const publishBtn = document.getElementById('publishDraftBtn') as HTMLButtonElement | null;
+  if (publishBtn) {
+    publishBtn.hidden = !user || !user.permissions.includes('cms:publish');
+  }
+  if (!pill) return;
+  if (!user) {
+    pill.hidden = true;
+    pill.textContent = '';
+    return;
+  }
+  pill.hidden = false;
+  pill.textContent = `${user.displayName} (${user.roles.join(', ')})`;
+}
+
+/**
+ * Re-displays the sign-in gate on session expiry WITHOUT clearing in-memory CMS edits (Phase 1G).
+ */
+function showGatePreservingEdits(message: string): void {
+  const gate = document.getElementById('adminGate');
+  const app = document.getElementById('adminApp');
+  const desc = document.getElementById('gateDesc');
+  const err = document.getElementById('gateError');
+  const input = document.getElementById('gateInput') as HTMLInputElement | null;
+  if (!gate || !app) return;
+
+  currentStaff = null;
+  renderStaffBadge(null);
+  app.hidden = true;
+  gate.hidden = false;
+
+  if (desc) {
+    desc.textContent = dirty
+      ? `${message} Your unsaved edits are preserved in memory — sign in again to continue.`
+      : message;
+  }
+  if (err) {
+    err.hidden = true;
+    err.textContent = '';
+  }
+  input?.focus();
+}
+
+function initGate(onUnlock: (user: StaffProfile) => void): void {
   const gate = document.getElementById('adminGate');
   const app = document.getElementById('adminApp');
   const form = document.getElementById('adminGateForm');
   const input = document.getElementById('gateInput') as HTMLInputElement | null;
-  const label = document.getElementById('gateLabel');
-  const submit = document.getElementById('gateSubmit');
+  const submit = document.getElementById('gateSubmit') as HTMLButtonElement | null;
   const err = document.getElementById('gateError');
-  if (!gate || !app || !form || !input || !label || !submit || !err) return;
+  if (!gate || !app || !form || !input || !submit || !err) return;
 
-  const showApp = () => {
+  const showApp = (user: StaffProfile) => {
+    currentStaff = user;
+    renderStaffBadge(user);
     gate.hidden = true;
     app.hidden = false;
-    onUnlock();
+    onUnlock(user);
   };
 
-  if (window.sessionStorage.getItem(SESSION_KEY) === '1') {
-    showApp();
-    return;
-  }
+  setUnauthorizedHandler(() => {
+    showGatePreservingEdits('Your session expired or was revoked.');
+  });
 
-  const storedHash = window.localStorage.getItem(PASS_HASH_KEY);
-  if (!storedHash) {
-    label.textContent = 'Create Local Admin Passcode (min 6 characters)';
-    input.placeholder = 'Set a passcode for this browser';
-    submit.textContent = 'Set Passcode & Unlock';
-  }
-
-  // Show / Hide passcode toggle (accessible)
+  // Show / Hide sign-in token toggle (accessible)
   const toggleBtn = document.getElementById('togglePassBtn');
   toggleBtn?.addEventListener('click', () => {
     const isHidden = input.type === 'password';
     input.type = isHidden ? 'text' : 'password';
     toggleBtn.textContent = isHidden ? 'Hide' : 'Show';
     toggleBtn.setAttribute('aria-pressed', String(isHidden));
-    toggleBtn.setAttribute('aria-label', isHidden ? 'Hide passcode' : 'Show passcode');
+    toggleBtn.setAttribute('aria-label', isHidden ? 'Hide token' : 'Show token');
     input.focus();
   });
 
-  // Reset local passcode helper
-  document.getElementById('resetPassBtn')?.addEventListener('click', () => {
-    if (!window.confirm('Clear the saved local passcode in this browser? You can set a new one right away.')) return;
-    window.localStorage.removeItem(PASS_HASH_KEY);
-    window.sessionStorage.removeItem(SESSION_KEY);
-    label.textContent = 'Create Local Admin Passcode (min 6 characters)';
-    input.placeholder = 'Set a passcode for this browser';
-    submit.textContent = 'Set Passcode & Unlock';
-    err.hidden = true;
-    input.removeAttribute('aria-invalid');
-    input.value = '';
-    input.focus();
-    showToast('Local passcode cleared. Set a new passcode.');
-  });
+  // Attempt to resume an existing valid HTTP-only server session.
+  void apiRequest<MeResponse>('/me', { retries: 1 })
+    .then((res) => {
+      showApp(res.user);
+    })
+    .catch((e) => {
+      if (e instanceof ApiError && e.status === 0) {
+        err.textContent = 'Backend API is unreachable. Start the API server or check /api/v1 routing.';
+        err.hidden = false;
+      }
+    });
 
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
-    const val = input.value.trim();
+    const idToken = input.value.trim();
     err.hidden = true;
     input.removeAttribute('aria-invalid');
 
-    const existing = window.localStorage.getItem(PASS_HASH_KEY);
-    if (!existing) {
-      if (val.length < 6) {
-        err.textContent = 'Please choose a passcode of at least 6 characters.';
-        err.hidden = false;
-        input.setAttribute('aria-invalid', 'true');
-        input.focus();
-        return;
-      }
-      const hash = await sha256(val);
-      window.localStorage.setItem(PASS_HASH_KEY, hash);
-      window.sessionStorage.setItem(SESSION_KEY, '1');
-      input.value = '';
-      showApp();
+    if (idToken.length < 10) {
+      err.textContent = 'Please enter a valid sign-in token.';
+      err.hidden = false;
+      input.setAttribute('aria-invalid', 'true');
+      input.focus();
       return;
     }
 
-    const attempt = await sha256(val);
-    if (attempt !== existing) {
-      err.textContent = 'Incorrect passcode. Please try again.';
+    submit.disabled = true;
+    const prevLabel = submit.textContent;
+    submit.textContent = 'Signing in…';
+
+    try {
+      const res = await apiRequest<MeResponse>('/auth/session', {
+        method: 'POST',
+        body: { idToken },
+      });
+      input.value = '';
+      showApp(res.user);
+      if (dirty) {
+        showToast('Signed back in — unsaved edits preserved.');
+      }
+    } catch (error) {
+      const msg =
+        error instanceof ApiError
+          ? error.message
+          : 'Unable to sign in right now. Please try again.';
+      err.textContent = msg;
       err.hidden = false;
       input.setAttribute('aria-invalid', 'true');
       input.select();
-      return;
+    } finally {
+      submit.disabled = false;
+      submit.textContent = prevLabel;
     }
-
-    window.sessionStorage.setItem(SESSION_KEY, '1');
-    input.value = '';
-    showApp();
   });
 }
 
 let initialized = false;
 
-function startCms(): void {
+function startCms(user: StaffProfile): void {
+  renderStaffBadge(user);
   if (initialized) return;
   initialized = true;
   updateCounts();
@@ -606,10 +658,26 @@ function startCms(): void {
   renderEditor();
   setStatus(`Saved ${new Date(state.updatedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`, false);
 
-  document.getElementById('lockBtn')?.addEventListener('click', () => {
-    window.sessionStorage.removeItem(SESSION_KEY);
-    window.location.reload();
+  document.getElementById('lockBtn')?.addEventListener('click', async () => {
+    try {
+      await apiRequest('/auth/logout', { method: 'POST' });
+    } catch {
+      // Clear local UI state even if the session was already revoked server-side.
+    }
+    showGatePreservingEdits('You have signed out.');
   });
+
+  document.getElementById('logoutAllBtn')?.addEventListener('click', async () => {
+    if (!window.confirm('Sign out and revoke sessions on ALL devices?')) return;
+    try {
+      await apiRequest('/auth/logout-all', { method: 'POST' });
+      showGatePreservingEdits('Signed out from all devices.');
+    } catch (error) {
+      showToast(error instanceof ApiError ? error.message : 'Unable to revoke all sessions.');
+    }
+  });
+
+  void currentStaff;
 
   document.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -621,7 +689,77 @@ function startCms(): void {
   });
 
   document.getElementById('addItemBtn')?.addEventListener('click', addNewItem);
-  document.getElementById('saveAllBtn')?.addEventListener('click', () => persist());
+  document.getElementById('exportPhotosBtn')?.addEventListener('click', async () => {
+    try {
+      const entries = await exportAllPhotos();
+      const summary = {
+        exportedAt: new Date().toISOString(),
+        origin: window.location.origin,
+        count: entries.length,
+        photos: entries.map((e) => ({
+          key: e.key,
+          mimeType: e.mimeType,
+          sizeBytes: e.sizeBytes,
+        })),
+      };
+      const blob = new Blob([JSON.stringify(summary, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `domain-expanders-photos-manifest-${new Date().toISOString().slice(0, 10)}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      showToast(`Exported manifest for ${entries.length} local photo(s).`);
+    } catch {
+      showToast('Unable to export IndexedDB photos.');
+    }
+  });
+
+  document.getElementById('publishDraftBtn')?.addEventListener('click', async () => {
+    if (!currentDraftRevisionId) {
+      showToast('Save a draft to the server first before publishing.');
+      return;
+    }
+    try {
+      await apiRequest(`/admin/revisions/${encodeURIComponent(currentDraftRevisionId)}/publish`, {
+        method: 'POST',
+      });
+      setStatus('Published', false);
+      showToast('Revision published live.');
+    } catch (error) {
+      showToast(error instanceof ApiError ? error.message : 'Unable to publish draft.');
+    }
+  });
+
+  document.getElementById('saveAllBtn')?.addEventListener('click', async () => {
+    if (!currentStaff) {
+      persist();
+      return;
+    }
+    try {
+      const res = await apiRequest<{ revisionId: string }>(`/admin/${activeTab}`, {
+        method: 'PUT',
+        body: {
+          baseRevision: currentDraftRevisionId,
+          items: state[activeTab],
+          changeSummary: `Saved ${activeTab} from Admin Studio`,
+        },
+      });
+      currentDraftRevisionId = res.revisionId;
+      state = saveCmsState(state);
+      updateCounts();
+      setStatus('Draft saved', false);
+      showToast(`Saved ${TAB_META[activeTab].title} as a draft revision.`);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 409) {
+        setStatus('Conflict — refresh draft', true);
+        showToast('Another editor updated this collection. Refresh before resubmitting.');
+        return;
+      }
+      // Keep local edits safe and surface clearly when backend storage is not wired yet.
+      persist('Saved locally (server draft sync unavailable).');
+    }
+  });
 
   document.getElementById('exportJsonBtn')?.addEventListener('click', () => {
     const blob = new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' });

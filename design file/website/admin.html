@@ -14,7 +14,7 @@
   <link rel="stylesheet" href="/src/styles.css" />
 </head>
 <body class="admin-body">
-  <!-- Local Access Gate (Note: client-side only until wired to backend auth) -->
+  <!-- Staff Sign-In Gate (Phase 1: server-verified HTTP-only session cookie + CSRF) -->
   <div class="admin-gate" id="adminGate">
     <form class="admin-gate-card" id="adminGateForm">
       <div class="admin-gate-brand">
@@ -27,26 +27,26 @@
         </div>
       </div>
 
-      <h1>Admin Access</h1>
-      <p class="admin-gate-desc" id="gateDesc">Enter your local admin passcode to unlock the CMS studio. This frontend gate prevents casual direct access (connect Supabase Auth for production security).</p>
+      <h1>Staff Sign-In</h1>
+      <p class="admin-gate-desc" id="gateDesc">Sign in with your invited Domain Expanders staff account. Privileged actions require MFA and a verified server session.</p>
 
       <label class="admin-field" for="gateInput">
-        <span id="gateLabel">Passcode</span>
+        <span id="gateLabel">Identity Provider Token</span>
         <div class="password-wrap">
-          <input type="password" id="gateInput" autocomplete="current-password" placeholder="Enter passcode" aria-describedby="gateDesc gateError" required />
-          <button type="button" class="password-toggle" id="togglePassBtn" aria-label="Show passcode" aria-pressed="false">Show</button>
+          <input type="password" id="gateInput" autocomplete="off" placeholder="Paste verified sign-in token" aria-describedby="gateDesc gateError" required />
+          <button type="button" class="password-toggle" id="togglePassBtn" aria-label="Show token" aria-pressed="false">Show</button>
         </div>
       </label>
 
       <p class="admin-gate-error" id="gateError" role="alert" aria-live="assertive" hidden></p>
 
       <div class="admin-gate-actions">
-        <button type="submit" class="btn btn-primary" id="gateSubmit">Unlock CMS</button>
+        <button type="submit" class="btn btn-primary" id="gateSubmit">Sign In</button>
         <a href="index.html" class="btn admin-btn-outline">← Back to Site</a>
       </div>
 
       <div class="admin-gate-foot">
-        <button type="button" class="btn-link-subtle" id="resetPassBtn">Reset local passcode</button>
+        <span class="mono-label" id="gateSessionNote">Unauthenticated requests fail closed (HTTP 401).</span>
       </div>
     </form>
   </div>
@@ -65,12 +65,15 @@
       </a>
 
       <div class="admin-header-actions">
+        <span class="admin-status-pill" id="staffIdentityPill" hidden></span>
         <span class="admin-status-pill" id="saveStatus">Saved locally</span>
         <button type="button" class="btn btn-sm admin-btn-outline" id="exportJsonBtn">Export JSON</button>
+        <button type="button" class="btn btn-sm admin-btn-outline" id="exportPhotosBtn" title="Export IndexedDB photo manifest for Phase 2 migration">Export Photos</button>
         <label class="btn btn-sm admin-btn-outline" for="importJsonInput">Import JSON</label>
         <input type="file" id="importJsonInput" accept="application/json" hidden />
         <button type="button" class="btn btn-sm admin-btn-danger" id="resetBtn">Reset</button>
-        <button type="button" class="btn btn-sm admin-btn-outline" id="lockBtn">Lock</button>
+        <button type="button" class="btn btn-sm admin-btn-outline" id="logoutAllBtn" title="Revoke sessions on all devices">Sign Out All</button>
+        <button type="button" class="btn btn-sm admin-btn-outline" id="lockBtn">Sign Out</button>
         <a href="index.html" class="btn btn-primary btn-sm">View Site ↗</a>
       </div>
     </div>
@@ -115,6 +118,7 @@
         </div>
         <div class="admin-workspace-actions">
           <button type="button" class="btn btn-sm admin-btn-outline" id="addItemBtn">+ Add Item</button>
+          <button type="button" class="btn btn-sm admin-btn-outline" id="publishDraftBtn" hidden>Publish Draft</button>
           <button type="button" class="btn btn-primary btn-sm" id="saveAllBtn">Save Changes</button>
         </div>
       </div>

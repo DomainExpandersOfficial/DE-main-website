@@ -1,9 +1,11 @@
 import { mountShell, type PageKey } from './layout';
-import { loadCmsState } from './data/cmsStore';
+import { fetchPublicSiteWithFallback, loadCmsState } from './data/cmsStore';
 import { getTeamPhoto, loadTeamPhotoWithFallback, projectPhotoKey } from './data/imageStore';
 import { CONTACT, LEGAL_DOCS } from './data/siteData';
 import type { LegalDoc } from './types';
 import { computeRatingSummary, findAdvisorReply } from './utils/advisor';
+import { initEnquiryModal } from './utils/enquiryForm';
+import { initOutboundTracking } from './utils/outbound';
 import { escapeHtml, waUrl, wireKeyboardTabs } from './utils/ui';
 
 const CMS = loadCmsState();
@@ -1508,4 +1510,13 @@ document.addEventListener('DOMContentLoaded', () => {
   initStoryTyping();
   initOffscreenAnimationPause();
   initScrollReveal();
+  initOutboundTracking();
+  initEnquiryModal(SERVICES, CONTACT.whatsappUrl);
+
+  // Refresh public collections from GET /api/v1/site when available; keep current snapshot on outage (2J).
+  void fetchPublicSiteWithFallback().then(({ source, state: fresh }) => {
+    if (source !== 'api') return;
+    if (fresh.updatedAt === CMS.updatedAt) return;
+    window.dispatchEvent(new CustomEvent('de:site-updated', { detail: fresh }));
+  });
 });

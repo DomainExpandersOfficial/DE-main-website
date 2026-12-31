@@ -1,0 +1,345 @@
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import test from 'node:test';
+import { buildApp } from '../dist/app.js';
+import { loadEnv } from '../dist/lib/env.js';
+import { evaluateAccess } from '../dist/modules/identity/permissions.js';
+import { createAuthGuards } from '../dist/modules/identity/routes.js';
+import { createSupabaseAuthVerifier } from '../dist/modules/identity/supabaseVerifier.js';
+
+function createMemoryStore(initialUsers) {
+  const users = new Map(initialUsers.map((u) => [u.id, { ...u, roles: [...u.roles], orgIds: [...(u.orgIds ?? [])], assignedProjectIds: [...(u.assignedProjectIds ?? [])] }]));
+  const sessions = new Map();
+  const auditEvents = [];
+  const invitations = new Map();
+
+  return {
+    auditEvents,
+    async findUserBySub(sub) {
+      for (const u of users.values()) if (u.authProviderSub === sub) return { ...u };
+      return null;
+    },
+    async findUserById(id) {
+      const u = users.get(id);
+      return u ? { ...u } : null;
+    },
+    async listUsers() {
+      return Array.from(users.values()).map((u) => ({ ...u }));
+    },
+    async activateInvitedUser(userId, sub, displayName, mfaVerified) {
+      const u = users.get(userId);
+      u.authProviderSub = sub;
+      u.status = 'ACTIVE';
+      if (displayName) u.displayName = displayName;
+      if (mfaVerified) u.mfaEnabled = true;
+      return { ...u };
+    },
+    async createSession(input) {
+      const session = { id: crypto.randomUUID(), revokedAt: null, ...input };
+      sessions.set(session.tokenHash, session);
+      return { ...session };
+    },
+    async findSessionByTokenHash(tokenHash) {
+      const session = sessions.get(tokenHash);
+      if (!session) return null;
+      const user = users.get(session.userId);
+      if (!user) return null;
+      return { session: { ...session }, user: { ...user } };
+    },
+    async revokeSession(sessionId) {
+      for (const s of sessions.values()) if (s.id === sessionId) s.revokedAt = new Date();
+    },
+    async revokeAllUserSessions(userId) {
+      const u = users.get(userId);
+      if (u) u.sessionVersion += 1;
+      for (const s of sessions.values()) if (s.userId === userId && !s.revokedAt) s.revokedAt = new Date();
+    },
+    async createInvitation(input) {
+      const user = {
+        id: crypto.randomUUID(),
+        authProviderSub: `invited:${input.email}`,
+        email: input.email,
+        displayName: input.displayName,
+        status: 'INVITED',
+        mfaEnabled: false,
+        sessionVersion: 1,
+        roles: [input.roleKey],
+        orgIds: [],
+        assignedProjectIds: [],
+      };
+      users.set(user.id, user);
+      const invitation = { id: crypto.randomUUID(), email: input.email, roleKey: input.roleKey, expiresAt: input.expiresAt, invitedById: input.invitedById };
+      invitations.set(invitation.id, invitation);
+      return { invitation, user: { ...user } };
+    },
+    async updateUser(input) {
+      const u = users.get(input.userId);
+      if (!u) return null;
+      if (input.roles) u.roles = [...input.roles];
+      if (input.status) u.status = input.status;
+      if (input.mfaEnabled !== undefined) u.mfaEnabled = input.mfaEnabled;
+      if (input.revokeSessions) {
+        u.sessionVersion += 1;
+        for (const s of sessions.values()) if (s.userId === u.id && !s.revokedAt) s.revokedAt = new Date();
+      }
+      return { ...u };
+    },
+    async recordAuditEvent(event) {
+      auditEvents.push({ id: crypto.randomUUID(), createdAt: new Date(), ...event });
+    },
+    async listAuditEvents(limit) {
+      return auditEvents.slice(-limit).reverse();
+    },
+  };
+}
+
+function makeEnv() {
+  return loadEnv({
+    NODE_ENV: 'test',
+    DATABASE_URL: 'postgresql://de_test:secret@localhost:5432/de_test?schema=public',
+    LOG_LEVEL: 'silent',
+    ALLOWED_ORIGINS: 'http://localhost:5173',
+    ENABLE_DOCS: 'false',
+  });
+}
+
+function parseCookies(res) {
+  const raw = res.headers['set-cookie'];
+  const list = Array.isArray(raw) ? raw : raw ? [raw] : [];
+  const map = {};
+  for (const item of list) {
+    const [pair] = item.split(';');
+    const [k, v] = pair.split('=');
+    map[k.trim()] = v?.trim() ?? '';
+  }
+  return map;
+}
+
+function cookieHeader(cookies) {
+  return Object.entries(cookies)
+    .map(([k, v]) => `${k}=${v}`)
+    .join('; ');
+}
+
+function sampleUsers() {
+  return [
+    { id: 'u-owner', authProviderSub: 'sub-owner', email: 'owner@de.test', displayName: 'Owner', status: 'ACTIVE', mfaEnabled: true, sessionVersion: 1, roles: ['owner'] },
+    { id: 'u-admin-nomfa', authProviderSub: 'sub-admin-nomfa', email: 'admin@de.test', displayName: 'Admin NoMFA', status: 'ACTIVE', mfaEnabled: false, sessionVersion: 1, roles: ['admin'] },
+    { id: 'u-editor', authProviderSub: 'sub-editor', email: 'editor@de.test', displayName: 'Editor', status: 'ACTIVE', mfaEnabled: false, sessionVersion: 1, roles: ['editor'] },
+    { id: 'u-sales', authProviderSub: 'sub-sales', email: 'sales@de.test', displayName: 'Sales', status: 'ACTIVE', mfaEnabled: false, sessionVersion: 1, roles: ['sales'] },
+    { id: 'u-dev', authProviderSub: 'sub-dev', email: 'dev@de.test', displayName: 'Dev', status: 'ACTIVE', mfaEnabled: false, sessionVersion: 1, roles: ['developer'], assignedProjectIds: ['proj-a'] },
+    { id: 'u-client-a', authProviderSub: 'sub-client-a', email: 'clienta@de.test', displayName: 'Client A', status: 'ACTIVE', mfaEnabled: false, sessionVersion: 1, roles: ['client'], orgIds: ['org-a'] },
+    { id: 'u-client-b', authProviderSub: 'sub-client-b', email: 'clientb@de.test', displayName: 'Client B', status: 'ACTIVE', mfaEnabled: false, sessionVersion: 1, roles: ['client'], orgIds: ['org-b'] },
+    { id: 'u-hr', authProviderSub: 'sub-hr', email: 'hr@de.test', displayName: 'HR', status: 'ACTIVE', mfaEnabled: false, sessionVersion: 1, roles: ['hr'] },
+    { id: 'u-finance', authProviderSub: 'sub-finance', email: 'fin@de.test', displayName: 'Finance', status: 'ACTIVE', mfaEnabled: true, sessionVersion: 1, roles: ['finance'] },
+  ];
+}
+
+function makeVerifier() {
+  const tokenMap = new Map([
+    ['tok-owner-valid', { sub: 'sub-owner', email: 'owner@de.test', mfaVerified: true }],
+    ['tok-editor-valid', { sub: 'sub-editor', email: 'editor@de.test', mfaVerified: false }],
+    ['tok-admin-nomfa', { sub: 'sub-admin-nomfa', email: 'admin@de.test', mfaVerified: false }],
+  ]);
+  return {
+    async verifyToken(token) {
+      return tokenMap.get(token) ?? null;
+    },
+  };
+}
+
+test('1F: role-by-role permission & record-scope matrix enforces least privilege', () => {
+  const byId = new Map(sampleUsers().map((u) => [u.id, u]));
+  assert.equal(evaluateAccess(byId.get('u-editor'), 'cms:draft').allowed, true);
+  assert.equal(evaluateAccess(byId.get('u-editor'), 'cms:publish').allowed, false);
+  assert.equal(evaluateAccess(byId.get('u-admin-nomfa'), 'cms:publish').allowed, false);
+  assert.equal(evaluateAccess(byId.get('u-admin-nomfa'), 'cms:publish').reason, 'MFA_REQUIRED');
+  assert.equal(evaluateAccess(byId.get('u-sales'), 'leads:convert').allowed, true);
+  assert.equal(evaluateAccess(byId.get('u-sales'), 'billing:approve').allowed, false);
+  assert.equal(evaluateAccess(byId.get('u-hr'), 'hr:applications:read').allowed, true);
+  assert.equal(evaluateAccess(byId.get('u-editor'), 'hr:applications:read').allowed, false);
+  assert.equal(evaluateAccess(byId.get('u-finance'), 'billing:approve').allowed, true);
+  assert.equal(evaluateAccess(byId.get('u-dev'), 'projects:write', { projectId: 'proj-a' }).allowed, true);
+  assert.equal(evaluateAccess(byId.get('u-dev'), 'projects:write', { projectId: 'proj-b' }).allowed, false);
+  assert.equal(evaluateAccess(byId.get('u-client-a'), 'projects:client:read', { ownerOrgId: 'org-a' }).allowed, true);
+  assert.equal(evaluateAccess(byId.get('u-client-a'), 'projects:client:read', { ownerOrgId: 'org-b' }).allowed, false);
+  assert.equal(evaluateAccess(byId.get('u-client-b'), 'cms:draft').allowed, false);
+});
+
+test('1E–1H: unauthenticated, invalid token, and editor publish guard fail safely', async () => {
+  const store = createMemoryStore(sampleUsers());
+  const env = makeEnv();
+  const app = await buildApp({ env, readinessCheck: async () => {}, identityStore: store, authVerifier: makeVerifier() });
+  const { requirePermission } = createAuthGuards({ env, store });
+  app.post('/api/v1/test/publish', { preHandler: requirePermission('cms:publish') }, async () => ({ ok: true }));
+
+  try {
+    assert.equal((await app.inject({ method: 'GET', url: '/api/v1/me' })).statusCode, 401);
+    assert.equal(
+      (await app.inject({ method: 'POST', url: '/api/v1/auth/session', payload: { idToken: 'bad-token-value-123' } })).statusCode,
+      401
+    );
+
+    // Editor logs in with HTTP-only session cookie
+    const login = await app.inject({ method: 'POST', url: '/api/v1/auth/session', payload: { idToken: 'tok-editor-valid' } });
+    assert.equal(login.statusCode, 201);
+    const setCookieHeader = Array.isArray(login.headers['set-cookie']) ? login.headers['set-cookie'].join(';') : login.headers['set-cookie'];
+    assert.match(setCookieHeader, /HttpOnly/i);
+    const cookies = parseCookies(login);
+
+    // GET /me works
+    const me = await app.inject({ method: 'GET', url: '/api/v1/me', headers: { cookie: cookieHeader(cookies) } });
+    assert.equal(me.statusCode, 200);
+    assert.equal(me.json().user.email, 'editor@de.test');
+
+    // Missing CSRF header -> 403
+    const noCsrf = await app.inject({
+      method: 'POST',
+      url: '/api/v1/test/publish',
+      headers: { cookie: cookieHeader(cookies) },
+    });
+    assert.equal(noCsrf.statusCode, 403);
+
+    // Valid CSRF header, wrong role (editor cannot publish) -> 403 + DENY audit event
+    const denied = await app.inject({
+      method: 'POST',
+      url: '/api/v1/test/publish',
+      headers: { cookie: cookieHeader(cookies), 'x-csrf-token': cookies.de_csrf },
+    });
+    assert.equal(denied.statusCode, 403);
+    assert.ok(store.auditEvents.some((e) => e.action === 'cms:publish' && e.outcome === 'DENY'));
+  } finally {
+    await app.close();
+  }
+});
+
+test('1H: suspending an account immediately invalidates its existing session', async () => {
+  const store = createMemoryStore(sampleUsers());
+  const env = makeEnv();
+  const app = await buildApp({ env, readinessCheck: async () => {}, identityStore: store, authVerifier: makeVerifier() });
+  try {
+    const ownerLogin = await app.inject({ method: 'POST', url: '/api/v1/auth/session', payload: { idToken: 'tok-owner-valid' } });
+    const ownerCookies = parseCookies(ownerLogin);
+
+    const editorLogin = await app.inject({ method: 'POST', url: '/api/v1/auth/session', payload: { idToken: 'tok-editor-valid' } });
+    const editorCookies = parseCookies(editorLogin);
+
+    // Owner cannot self-suspend
+    const selfSuspend = await app.inject({
+      method: 'PATCH',
+      url: '/api/v1/admin/users/u-owner',
+      headers: { cookie: cookieHeader(ownerCookies), 'x-csrf-token': ownerCookies.de_csrf },
+      payload: { status: 'SUSPENDED' },
+    });
+    assert.equal(selfSuspend.statusCode, 409);
+
+    // Owner invites a new staff user
+    const invite = await app.inject({
+      method: 'POST',
+      url: '/api/v1/admin/invitations',
+      headers: { cookie: cookieHeader(ownerCookies), 'x-csrf-token': ownerCookies.de_csrf },
+      payload: { email: 'new.editor@de.test', displayName: 'New Editor', roleKey: 'editor' },
+    });
+    assert.equal(invite.statusCode, 201);
+    assert.equal(invite.json().user.status, 'INVITED');
+
+    // Owner suspends editor
+    const suspend = await app.inject({
+      method: 'PATCH',
+      url: '/api/v1/admin/users/u-editor',
+      headers: { cookie: cookieHeader(ownerCookies), 'x-csrf-token': ownerCookies.de_csrf },
+      payload: { status: 'SUSPENDED' },
+    });
+    assert.equal(suspend.statusCode, 200);
+
+    // Editor's existing valid cookie is rejected immediately
+    const afterSuspend = await app.inject({ method: 'GET', url: '/api/v1/me', headers: { cookie: cookieHeader(editorCookies) } });
+    assert.equal(afterSuspend.statusCode, 401);
+  } finally {
+    await app.close();
+  }
+});
+
+test('1E: logout-all revokes all active sessions for the user', async () => {
+  const store = createMemoryStore(sampleUsers());
+  const env = makeEnv();
+  const app = await buildApp({ env, readinessCheck: async () => {}, identityStore: store, authVerifier: makeVerifier() });
+  try {
+    const devA = parseCookies(await app.inject({ method: 'POST', url: '/api/v1/auth/session', payload: { idToken: 'tok-owner-valid' } }));
+    const devB = parseCookies(await app.inject({ method: 'POST', url: '/api/v1/auth/session', payload: { idToken: 'tok-owner-valid' } }));
+
+    const out = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/logout-all',
+      headers: { cookie: cookieHeader(devA), 'x-csrf-token': devA.de_csrf },
+    });
+    assert.equal(out.statusCode, 200);
+
+    assert.equal((await app.inject({ method: 'GET', url: '/api/v1/me', headers: { cookie: cookieHeader(devA) } })).statusCode, 401);
+    assert.equal((await app.inject({ method: 'GET', url: '/api/v1/me', headers: { cookie: cookieHeader(devB) } })).statusCode, 401);
+  } finally {
+    await app.close();
+  }
+});
+
+test('1E: cross-origin state-changing request is denied even with valid CSRF token', async () => {
+  const store = createMemoryStore(sampleUsers());
+  const env = makeEnv();
+  const app = await buildApp({ env, readinessCheck: async () => {}, identityStore: store, authVerifier: makeVerifier() });
+  try {
+    const cookies = parseCookies(await app.inject({ method: 'POST', url: '/api/v1/auth/session', payload: { idToken: 'tok-owner-valid' } }));
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/logout',
+      headers: {
+        cookie: cookieHeader(cookies),
+        origin: 'https://evil.example',
+        'x-csrf-token': cookies.de_csrf,
+      },
+    });
+    assert.equal(res.statusCode, 403);
+    assert.ok(store.auditEvents.some((e) => e.action === 'csrf.origin_denied' && e.outcome === 'DENY'));
+  } finally {
+    await app.close();
+  }
+});
+
+test('1E / ADR-006: Supabase verifier validates active token, extracts aal2 MFA, and fails closed', async () => {
+  const jwtPayload = Buffer.from(JSON.stringify({ aal: 'aal2' })).toString('base64url');
+  const fakeJwt = `hdr.${jwtPayload}.sig`;
+
+  const okVerifier = createSupabaseAuthVerifier({
+    supabaseUrl: 'https://demo.supabase.co',
+    supabaseAnonKey: 'anon-key-123456',
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          id: 'supa-user-1',
+          email: 'Owner@DE.Test',
+          user_metadata: { full_name: 'Harsh' },
+          factors: [{ status: 'verified' }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      ),
+  });
+
+  const verified = await okVerifier.verifyToken(fakeJwt);
+  assert.equal(verified.sub, 'supa-user-1');
+  assert.equal(verified.email, 'owner@de.test');
+  assert.equal(verified.displayName, 'Harsh');
+  assert.equal(verified.mfaVerified, true);
+
+  const failVerifier = createSupabaseAuthVerifier({
+    supabaseUrl: 'https://demo.supabase.co',
+    supabaseAnonKey: 'anon-key-123456',
+    fetchImpl: async () => new Response('unauthorized', { status: 401 }),
+  });
+  assert.equal(await failVerifier.verifyToken('bad.token.here'), null);
+
+  const errVerifier = createSupabaseAuthVerifier({
+    supabaseUrl: 'https://demo.supabase.co',
+    supabaseAnonKey: 'anon-key-123456',
+    fetchImpl: async () => { throw new Error('timeout'); },
+  });
+  assert.equal(await errVerifier.verifyToken('any.token.here'), null);
+});

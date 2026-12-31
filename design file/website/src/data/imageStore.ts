@@ -92,3 +92,41 @@ export function projectPhotoKey(id: string, index: number): string {
   const slug = id.trim().toLowerCase();
   return slug ? `project:${slug}` : `project-idx:${index}`;
 }
+
+export interface ExportedPhotoEntry {
+  key: string;
+  mimeType: string;
+  sizeBytes: number;
+  blob: Blob;
+}
+
+/**
+ * Dumps all IndexedDB photos with their original keys for Phase 2E migration backup.
+ */
+export async function exportAllPhotos(): Promise<ExportedPhotoEntry[]> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const entries: ExportedPhotoEntry[] = [];
+    const tx = db.transaction(STORE_NAME, 'readonly');
+    const store = tx.objectStore(STORE_NAME);
+    const req = store.openCursor();
+    req.onsuccess = () => {
+      const cursor = req.result;
+      if (!cursor) {
+        resolve(entries);
+        return;
+      }
+      const blob = cursor.value as Blob;
+      if (blob instanceof Blob) {
+        entries.push({
+          key: String(cursor.key),
+          mimeType: blob.type || 'application/octet-stream',
+          sizeBytes: blob.size,
+          blob,
+        });
+      }
+      cursor.continue();
+    };
+    req.onerror = () => reject(req.error ?? new Error('Photo export failed'));
+  });
+}

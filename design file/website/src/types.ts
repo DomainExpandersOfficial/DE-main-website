@@ -29,6 +29,7 @@ export interface ProjectItem {
 }
 
 export interface PipelineStage {
+  id: string;
   number: string;
   code: string;
   phase: string;
@@ -42,7 +43,7 @@ export interface PipelineStage {
 }
 
 export interface TeamMember {
-  id?: string;
+  id: string;
   name: string;
   initials: string;
   role: string;
@@ -60,6 +61,7 @@ export interface TestimonialItem {
 }
 
 export interface FaqItem {
+  id: string;
   question: string;
   answer: string;
   category: string;
@@ -67,6 +69,7 @@ export interface FaqItem {
 }
 
 export interface AdvisorEntry {
+  id: string;
   keys: string[];
   tag: string;
   answer: string;

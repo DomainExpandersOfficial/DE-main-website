@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  frontend:
+    name: Frontend verify
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: design file/website
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: design file/website/package-lock.json
+      - run: npm ci
+      - run: npm run verify
+
+  backend:
+    name: Backend verify & migration check
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: de_ci
+          POSTGRES_PASSWORD: de_ci_password
+          POSTGRES_DB: de_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U de_ci -d de_ci"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      NODE_ENV: test
+      DATABASE_URL: postgresql://de_ci:de_ci_password@localhost:5432/de_ci?schema=public
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install
+      - run: npx prisma generate
+      - run: npm run prisma:validate
+      - run: npm run typecheck
+      - run: npm run build
+      - run: npm test
+      - name: Verify schema push & role seed on disposable PostgreSQL
+        run: |
+          npx prisma db push --skip-generate
+          SEED_SYNTHETIC_USERS=true npm run prisma:seed

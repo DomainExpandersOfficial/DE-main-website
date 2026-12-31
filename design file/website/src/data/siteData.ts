@@ -192,6 +192,7 @@ export const PROJECTS: ProjectItem[] = [
 
 export const PIPELINE_STAGES: PipelineStage[] = [
   {
+    id: 'stage-discover',
     number: '01',
     code: 'PHASE_01_DISC',
     phase: 'DISCOVER',
@@ -205,6 +206,7 @@ export const PIPELINE_STAGES: PipelineStage[] = [
     coord: 'SYS.INIT // 28.61°N 77.18°E',
   },
   {
+    id: 'stage-design',
     number: '02',
     code: 'PHASE_02_DSGN',
     phase: 'DESIGN',
@@ -218,6 +220,7 @@ export const PIPELINE_STAGES: PipelineStage[] = [
     coord: 'SYS.ARCH // 12.97°N 77.59°E',
   },
   {
+    id: 'stage-engineer',
     number: '03',
     code: 'PHASE_03_ENGN',
     phase: 'ENGINEER',
@@ -231,6 +234,7 @@ export const PIPELINE_STAGES: PipelineStage[] = [
     coord: 'SYS.CORE // 37.77°N 122.41°W',
   },
   {
+    id: 'stage-scale',
     number: '04',
     code: 'PHASE_04_SCAL',
     phase: 'SCALE',
@@ -247,48 +251,56 @@ export const PIPELINE_STAGES: PipelineStage[] = [
 
 export const TEAM: TeamMember[] = [
   {
+    id: 'team-harsh-vardhan-mishra',
     name: 'Harsh Vardhan Mishra',
     initials: 'HM',
     role: 'Director & CEO',
     email: 'harsh2018vardhanmishra@gmail.com',
   },
   {
+    id: 'team-ankit-mishra',
     name: 'Ankit Mishra',
     initials: 'AM',
     role: 'MD',
     email: 'sm221925@gmail.com',
   },
   {
+    id: 'team-adarsh-mishra',
     name: 'Adarsh Mishra',
     initials: 'AM',
     role: 'CMO — Domain Expanders',
     email: 'Adarshmishra210407@gmail.com',
   },
   {
+    id: 'team-anshu-soni',
     name: 'Anshu Soni',
     initials: 'AS',
     role: 'CTO',
     email: 'anshulsoni3019@gmail.com',
   },
   {
+    id: 'team-priyanshu-keshrwani',
     name: 'Priyanshu Keshrwani',
     initials: 'PK',
     role: 'Research & Development Team Lead',
     email: 'Priyanshukeshrwani70@gmail.com',
   },
   {
+    id: 'team-aishwary-kumar',
     name: 'Aishwary Kumar',
     initials: 'AK',
     role: 'UI/UX Designer',
     email: 'aishwarykumar6306@gmail.com',
   },
   {
+    id: 'team-ankur-mishra',
     name: 'Ankur Mishra',
     initials: 'AM',
     role: 'Marketing Head — NCR Branch',
     email: 'ankurmishra6989@gmail.com',
   },
   {
+    id: 'team-raj-mishra',
     name: 'Raj Mishra',
     initials: 'RM',
     role: 'Marketing Head — Varanasi Branch, Graphic Designer & Social Media Handler',
@@ -317,6 +329,7 @@ export const TESTIMONIALS: TestimonialItem[] = [
 
 export const FAQS: FaqItem[] = [
   {
+    id: 'faq-timeline',
     question: 'What is the typical delivery timeline for an engineering or AI project?',
     answer:
       'Most core projects ship within 4 to 6 weeks. Following our discovery and scoping sprint, we establish a guaranteed milestone calendar with weekly live staging demonstrations.',
@@ -324,6 +337,7 @@ export const FAQS: FaqItem[] = [
     highlight: 'DEPLOY (4-6 WEEKS)',
   },
   {
+    id: 'faq-startups-enterprise',
     question: 'Do you work with early-stage startups or only enterprise clients?',
     answer:
       'Both. Our Starter plan is explicitly tailored for agile founders launching their minimum viable empire, while our Enterprise tier is designed for companies scaling beyond 10,000 concurrent users.',
@@ -331,6 +345,7 @@ export const FAQS: FaqItem[] = [
     highlight: '10K+ CONCURRENT USERS',
   },
   {
+    id: 'faq-ai-first',
     question: "What does 'AI-first engineering' mean in practice?",
     answer:
       "It means we don't treat AI as a gimmick or chatbot plugin. We design the core database schemas, APIs, and background job queues so autonomous AI agents can ingest inputs, make contextual decisions, and execute multi-step business actions 24/7.",
@@ -338,6 +353,7 @@ export const FAQS: FaqItem[] = [
     highlight: 'PERSISTENT MEMORY',
   },
   {
+    id: 'faq-support',
     question: 'Do you offer post-launch maintenance and continuous support?',
     answer:
       'Yes. Every engagement includes dedicated post-launch monitoring. Growth and Enterprise contracts feature priority response times, 99.9% uptime SLAs, and an on-call engineering pod.',
@@ -348,6 +364,7 @@ export const FAQS: FaqItem[] = [
 
 export const ADVISOR_KB: AdvisorEntry[] = [
   {
+    id: 'kb-timeline',
     keys: ['time', 'long', 'week', 'delivery', 'timeline', 'schedule'],
     tag: 'DELIVERY PIPELINE',
     answer:
@@ -356,6 +373,7 @@ export const ADVISOR_KB: AdvisorEntry[] = [
     ctaHref: `${WHATSAPP_BASE}?text=${encodeURIComponent("Hi Domain Expanders! I'd like to scope a project timeline.")}`,
   },
   {
+    id: 'kb-ai',
     keys: ['ai', 'agent', 'llm', 'automation', 'first'],
     tag: 'AI-FIRST ARCHITECTURE',
     answer:
@@ -364,6 +382,7 @@ export const ADVISOR_KB: AdvisorEntry[] = [
     ctaHref: 'services.html#services',
   },
   {
+    id: 'kb-publicspark',
     keys: ['publicspark', 'news', 'media', 'madhya', 'anuppur', 'umaria', 'maihar'],
     tag: 'CASE STUDY // 02',
     answer:
@@ -372,6 +391,7 @@ export const ADVISOR_KB: AdvisorEntry[] = [
     ctaHref: 'https://publicspark.in',
   },
   {
+    id: 'kb-erp',
     keys: ['erp', 'school', 'de erp', 'records'],
     tag: 'CASE STUDY // 01',
     answer:
@@ -380,6 +400,7 @@ export const ADVISOR_KB: AdvisorEntry[] = [
     ctaHref: 'projects.html#work',
   },
   {
+    id: 'kb-pricing',
     keys: ['startup', 'enterprise', 'plan', 'price', 'pricing', 'cost'],
     tag: 'ENGAGEMENT SCOPE',
     answer:
@@ -388,6 +409,7 @@ export const ADVISOR_KB: AdvisorEntry[] = [
     ctaHref: `${WHATSAPP_BASE}?text=${encodeURIComponent('Hi Domain Expanders! I want to discuss project scope and pricing.')}`,
   },
   {
+    id: 'kb-team',
     keys: ['team', 'lead', 'ceo', 'cto', 'founder', 'who', 'harsh', 'adarsh', 'ankit', 'anshu'],
     tag: 'LEADERSHIP // ABOUT US',
     answer:
@@ -396,6 +418,7 @@ export const ADVISOR_KB: AdvisorEntry[] = [
     ctaHref: 'about.html#about',
   },
   {
+    id: 'kb-contact',
     keys: ['contact', 'email', 'phone', 'whatsapp', 'hours', 'call'],
     tag: '24H RESPONSE SLA',
     answer:

@@ -80,7 +80,7 @@ test('FE-08: team photos use stable ID keys with legacy fallback', () => {
   const types = read('src/types.ts');
   const store = read('src/data/imageStore.ts');
   const admin = read('src/admin.ts');
-  assert.match(types, /export interface TeamMember\s*\{[\s\S]*?id\?:\s*string;/);
+  assert.match(types, /export interface TeamMember\s*\{[\s\S]*?id\??:\s*string;/);
   assert.match(store, /export function stableTeamPhotoKey/);
   assert.match(store, /export async function loadTeamPhotoWithFallback/);
   assert.match(admin, /id:\s*`member-\$\{Date\.now\(\)\}-/);

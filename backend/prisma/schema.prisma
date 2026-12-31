@@ -1,0 +1,389 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum UserStatus {
+  INVITED
+  ACTIVE
+  SUSPENDED
+}
+
+enum AuditOutcome {
+  ALLOW
+  DENY
+  SUCCESS
+  FAIL
+}
+
+enum JobStatus {
+  PENDING
+  PROCESSING
+  SUCCEEDED
+  FAILED
+  DEAD
+}
+
+model User {
+  id              String       @id @default(cuid())
+  authProviderSub String       @unique @map("auth_provider_sub")
+  email           String       @unique
+  displayName     String       @map("display_name")
+  status          UserStatus   @default(INVITED)
+  mfaEnabled      Boolean      @default(false) @map("mfa_enabled")
+  sessionVersion  Int          @default(1) @map("session_version")
+  createdAt       DateTime     @default(now()) @map("created_at")
+  updatedAt       DateTime     @updatedAt @map("updated_at")
+
+  roles           UserRole[]     @relation("UserAssignedRoles")
+  assignedRoles   UserRole[]     @relation("RoleAssigner")
+  auditEvents     AuditEvent[]
+  sessions        Session[]
+  sentInvitations Invitation[]   @relation("InvitationSender")
+  authoredRevs    SiteRevision[] @relation("RevisionAuthor")
+  approvedRevs    SiteRevision[] @relation("RevisionApprover")
+  uploadedMedia   MediaAsset[]
+  ownedLeads      Lead[]         @relation("LeadOwner")
+  leadNotes       LeadNote[]
+  followUps       FollowUp[]
+  leadEvents      LeadEvent[]
+
+  @@map("users")
+}
+
+model Session {
+  id             String    @id @default(cuid())
+  userId         String    @map("user_id")
+  tokenHash      String    @unique @map("token_hash")
+  csrfTokenHash  String    @map("csrf_token_hash")
+  sessionVersion Int       @map("session_version")
+  expiresAt      DateTime  @map("expires_at")
+  revokedAt      DateTime? @map("revoked_at")
+  userAgent      String?   @map("user_agent")
+  createdAt      DateTime  @default(now()) @map("created_at")
+
+  user           User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, revokedAt])
+  @@index([expiresAt])
+  @@map("sessions")
+}
+
+model Invitation {
+  id          String    @id @default(cuid())
+  email       String
+  roleKey     String    @map("role_key")
+  tokenHash   String    @unique @map("token_hash")
+  invitedById String    @map("invited_by_id")
+  expiresAt   DateTime  @map("expires_at")
+  acceptedAt  DateTime? @map("accepted_at")
+  revokedAt   DateTime? @map("revoked_at")
+  createdAt   DateTime  @default(now()) @map("created_at")
+
+  invitedBy   User      @relation("InvitationSender", fields: [invitedById], references: [id], onDelete: Restrict)
+
+  @@index([email, acceptedAt])
+  @@map("invitations")
+}
+
+model Role {
+  id          String     @id @default(cuid())
+  key         String     @unique
+  description String
+  createdAt   DateTime   @default(now()) @map("created_at")
+
+  users       UserRole[]
+
+  @@map("roles")
+}
+
+model UserRole {
+  userId       String   @map("user_id")
+  roleId       String   @map("role_id")
+  assignedById String?  @map("assigned_by_id")
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  user         User     @relation("UserAssignedRoles", fields: [userId], references: [id], onDelete: Cascade)
+  role         Role     @relation(fields: [roleId], references: [id], onDelete: Restrict)
+  assignedBy   User?    @relation("RoleAssigner", fields: [assignedById], references: [id], onDelete: SetNull)
+
+  @@id([userId, roleId])
+  @@index([roleId])
+  @@map("user_roles")
+}
+
+model AuditEvent {
+  id           String       @id @default(cuid())
+  actorUserId  String?      @map("actor_user_id")
+  action       String
+  targetType   String       @map("target_type")
+  targetId     String?      @map("target_id")
+  outcome      AuditOutcome
+  requestId    String?      @map("request_id")
+  metadataJson Json?        @map("metadata_json")
+  createdAt    DateTime     @default(now()) @map("created_at")
+
+  actor        User?        @relation(fields: [actorUserId], references: [id], onDelete: SetNull)
+
+  @@index([actorUserId, createdAt])
+  @@index([targetType, targetId])
+  @@index([action, createdAt])
+  @@map("audit_events")
+}
+
+model Job {
+  id          String    @id @default(cuid())
+  type        String
+  payloadJson Json      @map("payload_json")
+  status      JobStatus @default(PENDING)
+  attempts    Int       @default(0)
+  maxAttempts Int       @default(5) @map("max_attempts")
+  availableAt DateTime  @default(now()) @map("available_at")
+  lockedAt    DateTime? @map("locked_at")
+  lockedBy    String?   @map("locked_by")
+  lastError   String?   @map("last_error")
+  dedupeKey   String?   @unique @map("dedupe_key")
+  createdAt   DateTime  @default(now()) @map("created_at")
+  updatedAt   DateTime  @updatedAt @map("updated_at")
+
+  @@index([status, availableAt, attempts])
+  @@map("jobs")
+}
+
+enum RevisionStatus {
+  DRAFT
+  PUBLISHED
+  ARCHIVED
+}
+
+enum MediaVisibility {
+  PUBLIC
+  PRIVATE
+}
+
+enum MediaStatus {
+  PENDING
+  READY
+  QUARANTINED
+  RETIRED
+}
+
+model SiteRevision {
+  id               String         @id @default(cuid())
+  siteKey          String         @default("default") @map("site_key")
+  revisionNumber   Int            @map("revision_number")
+  parentRevisionId String?        @map("parent_revision_id")
+  status           RevisionStatus @default(DRAFT)
+  contentJson      Json           @map("content_json")
+  changeSummary    String?        @map("change_summary")
+  authorId         String         @map("author_id")
+  approvedById     String?        @map("approved_by_id")
+  approvedAt       DateTime?      @map("approved_at")
+  createdAt        DateTime       @default(now()) @map("created_at")
+
+  author           User           @relation("RevisionAuthor", fields: [authorId], references: [id], onDelete: Restrict)
+  approvedBy       User?          @relation("RevisionApprover", fields: [approvedById], references: [id], onDelete: SetNull)
+  parentRevision   SiteRevision?  @relation("RevisionLineage", fields: [parentRevisionId], references: [id], onDelete: SetNull)
+  childRevisions   SiteRevision[] @relation("RevisionLineage")
+  activeForSite    SitePointer?   @relation("ActiveRevision")
+  draftForSite     SitePointer?   @relation("DraftRevision")
+
+  @@unique([siteKey, revisionNumber])
+  @@index([siteKey, status, createdAt])
+  @@map("site_revisions")
+}
+
+model SitePointer {
+  siteKey          String        @id @default("default") @map("site_key")
+  activeRevisionId String?       @unique @map("active_revision_id")
+  draftRevisionId  String?       @unique @map("draft_revision_id")
+  updatedAt        DateTime      @updatedAt @map("updated_at")
+
+  activeRevision   SiteRevision? @relation("ActiveRevision", fields: [activeRevisionId], references: [id], onDelete: SetNull)
+  draftRevision    SiteRevision? @relation("DraftRevision", fields: [draftRevisionId], references: [id], onDelete: SetNull)
+
+  @@map("site_pointers")
+}
+
+model MediaAsset {
+  id                String          @id @default(cuid())
+  visibility        MediaVisibility @default(PUBLIC)
+  status            MediaStatus     @default(PENDING)
+  storageKey        String          @unique @map("storage_key")
+  mimeType          String          @map("mime_type")
+  expectedSizeBytes Int             @map("expected_size_bytes")
+  actualSizeBytes   Int?            @map("actual_size_bytes")
+  width             Int?
+  height            Int?
+  sha256            String?
+  ownerType         String?         @map("owner_type")
+  ownerId           String?         @map("owner_id")
+  uploadedById      String          @map("uploaded_by_id")
+  createdAt         DateTime        @default(now()) @map("created_at")
+  updatedAt         DateTime        @updatedAt @map("updated_at")
+
+  uploadedBy        User            @relation(fields: [uploadedById], references: [id], onDelete: Restrict)
+
+  @@index([visibility, status])
+  @@index([ownerType, ownerId])
+  @@map("media_assets")
+}
+
+enum ContactMethod {
+  EMAIL
+  PHONE
+  WHATSAPP
+}
+
+enum LeadStage {
+  NEW
+  CONTACTED
+  MEETING_SCHEDULED
+  PROPOSAL_SENT
+  NEGOTIATION
+  WON
+  LOST
+}
+
+enum LeadSource {
+  WEB_FORM
+  ADVISOR
+  REFERRAL
+  DIRECT
+  OTHER
+}
+
+model ClientOrg {
+  id        String         @id @default(cuid())
+  name      String
+  slug      String         @unique
+  createdAt DateTime       @default(now()) @map("created_at")
+  updatedAt DateTime       @updatedAt @map("updated_at")
+
+  leads     Lead[]
+  briefs    ProjectBrief[]
+
+  @@map("client_orgs")
+}
+
+model ProjectBrief {
+  id          String    @id @default(cuid())
+  clientOrgId String    @map("client_org_id")
+  title       String
+  summary     String
+  serviceId   String?   @map("service_id")
+  budgetRange String?   @map("budget_range")
+  targetDate  String?   @map("target_date")
+  createdAt   DateTime  @default(now()) @map("created_at")
+
+  clientOrg   ClientOrg @relation(fields: [clientOrgId], references: [id], onDelete: Restrict)
+  lead        Lead?
+
+  @@map("project_briefs")
+}
+
+model Lead {
+  id                      String        @id @default(cuid())
+  reference               String        @unique
+  idempotencyKey          String        @unique @map("idempotency_key")
+  payloadFingerprint      String        @map("payload_fingerprint")
+  version                 Int           @default(1)
+  name                    String
+  contactMethod           ContactMethod @map("contact_method")
+  contactValue            String        @map("contact_value")
+  serviceId               String?       @map("service_id")
+  company                 String?
+  budgetRange             String?       @map("budget_range")
+  targetDate              String?       @map("target_date")
+  referenceUrl            String?       @map("reference_url")
+  brief                   String
+  source                  LeadSource    @default(WEB_FORM)
+  stage                   LeadStage     @default(NEW)
+  lostReason              String?       @map("lost_reason")
+  ownerUserId             String?       @map("owner_user_id")
+  nextAction              String?       @map("next_action")
+  nextFollowUpAt          DateTime?     @map("next_follow_up_at")
+  firstHumanReplyAt       DateTime?     @map("first_human_reply_at")
+  meetingAt               DateTime?     @map("meeting_at")
+  meetingTimezone         String?       @map("meeting_timezone")
+  marketingOptIn          Boolean       @default(false) @map("marketing_opt_in")
+  privacyAcceptedAt       DateTime      @default(now()) @map("privacy_accepted_at")
+  attachmentMediaId       String?       @map("attachment_media_id")
+  convertedClientOrgId    String?       @unique @map("converted_client_org_id")
+  convertedProjectBriefId String?       @unique @map("converted_project_brief_id")
+  createdAt               DateTime      @default(now()) @map("created_at")
+  updatedAt               DateTime      @updatedAt @map("updated_at")
+
+  owner                   User?         @relation("LeadOwner", fields: [ownerUserId], references: [id], onDelete: SetNull)
+  convertedClientOrg      ClientOrg?    @relation(fields: [convertedClientOrgId], references: [id], onDelete: SetNull)
+  convertedProjectBrief   ProjectBrief? @relation(fields: [convertedProjectBriefId], references: [id], onDelete: SetNull)
+  notes                   LeadNote[]
+  followUps               FollowUp[]
+  events                  LeadEvent[]
+
+  @@index([stage, ownerUserId, createdAt])
+  @@index([createdAt])
+  @@map("leads")
+}
+
+model LeadNote {
+  id           String   @id @default(cuid())
+  leadId       String   @map("lead_id")
+  authorUserId String   @map("author_user_id")
+  body         String
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  lead         Lead     @relation(fields: [leadId], references: [id], onDelete: Cascade)
+  author       User     @relation(fields: [authorUserId], references: [id], onDelete: Restrict)
+
+  @@index([leadId, createdAt])
+  @@map("lead_notes")
+}
+
+model FollowUp {
+  id          String    @id @default(cuid())
+  leadId      String    @map("lead_id")
+  ownerUserId String    @map("owner_user_id")
+  dueAt       DateTime  @map("due_at")
+  note        String
+  completedAt DateTime? @map("completed_at")
+  createdAt   DateTime  @default(now()) @map("created_at")
+
+  lead        Lead      @relation(fields: [leadId], references: [id], onDelete: Cascade)
+  owner       User      @relation(fields: [ownerUserId], references: [id], onDelete: Restrict)
+
+  @@index([ownerUserId, completedAt, dueAt])
+  @@map("follow_ups")
+}
+
+model LeadEvent {
+  id           String     @id @default(cuid())
+  leadId       String     @map("lead_id")
+  actorUserId  String?    @map("actor_user_id")
+  eventType    String     @map("event_type")
+  fromStage    LeadStage? @map("from_stage")
+  toStage      LeadStage? @map("to_stage")
+  metadataJson Json?      @map("metadata_json")
+  createdAt    DateTime   @default(now()) @map("created_at")
+
+  lead         Lead       @relation(fields: [leadId], references: [id], onDelete: Cascade)
+  actor        User?      @relation(fields: [actorUserId], references: [id], onDelete: SetNull)
+
+  @@index([leadId, createdAt])
+  @@map("lead_events")
+}
+
+model OutboundEvent {
+  id        String   @id @default(cuid())
+  eventType String   @map("event_type")
+  pagePath  String   @map("page_path")
+  serviceId String?  @map("service_id")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([eventType, createdAt])
+  @@map("outbound_events")
+}

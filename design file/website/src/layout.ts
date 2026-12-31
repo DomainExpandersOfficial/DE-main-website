@@ -182,6 +182,7 @@ export function mountShell(activePage: PageKey): void {
                 <li><a href="about.html">About Us / Team →</a></li>
                 <li><a href="faq.html">FAQ →</a></li>
                 <li><a href="#contact">Contact Pod →</a></li>
+                <li><a href="#enquiry" data-open-enquiry>Written Enquiry →</a></li>
               </ul>
               <p class="col-foot"><span>SPRINT CYCLE</span><span class="text-cyan">4–6 WKS</span></p>
             </div>

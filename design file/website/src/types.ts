@@ -26,6 +26,7 @@ export interface ProjectItem {
   linkText: string;
   features: string[];
   imageUrl?: string;
+  mediaId?: string;
 }
 
 export interface PipelineStage {
@@ -49,6 +50,7 @@ export interface TeamMember {
   role: string;
   email: string;
   photoUrl?: string;
+  mediaId?: string;
 }
 
 export interface TestimonialItem {

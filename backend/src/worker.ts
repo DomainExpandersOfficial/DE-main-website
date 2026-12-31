@@ -1,66 +1,68 @@
 import crypto from 'node:crypto';
 import { disconnectPrisma, getPrismaClient } from './lib/db.js';
 import { loadEnv, type AppEnv } from './lib/env.js';
+import {
+  claimNextJob,
+  finishClaimedJob,
+  reapExhaustedExpiredJobs,
+  runCachePurge,
+  type ClaimedJob,
+} from './modules/jobs/queue.js';
 import { executeEmailJob, type EmailSenderAdapter } from './modules/leads/emailWorker.js';
 import { createResendEmailSender } from './modules/leads/resendSender.js';
-
-interface ClaimedJob {
-  id: string;
-  type: string;
-  payload_json: Record<string, unknown>;
-  attempts: number;
-  max_attempts: number;
-  dedupe_key: string | null;
-}
 
 const workerId = `worker-${crypto.randomUUID().slice(0, 8)}`;
 let stopping = false;
 
-async function claimNextJob(maxAttempts: number): Promise<ClaimedJob | null> {
+async function processJob(
+  job: ClaimedJob,
+  env: AppEnv,
+  emailSender: EmailSenderAdapter | null
+): Promise<void> {
   const prisma = getPrismaClient();
-  const rows = await prisma.$queryRaw<ClaimedJob[]>`
-    WITH next_job AS (
-      SELECT id
-      FROM jobs
-      WHERE status IN ('PENDING', 'FAILED')
-        AND attempts < LEAST(max_attempts, ${maxAttempts})
-        AND available_at <= NOW()
-      ORDER BY available_at ASC, created_at ASC
-      FOR UPDATE SKIP LOCKED
-      LIMIT 1
-    )
-    UPDATE jobs
-    SET status = 'PROCESSING',
-        attempts = attempts + 1,
-        locked_at = NOW(),
-        locked_by = ${workerId},
-        updated_at = NOW()
-    FROM next_job
-    WHERE jobs.id = next_job.id
-    RETURNING jobs.id, jobs.type, jobs.payload_json, jobs.attempts, jobs.max_attempts, jobs.dedupe_key
-  `;
-  return rows[0] ?? null;
-}
-
-async function finishJob(jobId: string, status: 'SUCCEEDED' | 'FAILED' | 'DEAD', lastError?: string | null, retryDelaySeconds?: number): Promise<void> {
-  const prisma = getPrismaClient();
-  await prisma.job.update({
-    where: { id: jobId },
-    data: {
+  const complete = async (
+    status: 'SUCCEEDED' | 'FAILED' | 'DEAD',
+    lastError?: string | null,
+    retryDelaySeconds?: number
+  ) => {
+    const owned = await finishClaimedJob(prisma, {
+      jobId: job.id,
+      workerId,
+      claimAttempt: job.attempts,
       status,
-      lastError: lastError ?? null,
-      lockedAt: null,
-      lockedBy: null,
-      ...(retryDelaySeconds ? { availableAt: new Date(Date.now() + retryDelaySeconds * 1000) } : {}),
-    },
-  });
-}
+      lastError,
+      retryDelaySeconds,
+    });
+    if (!owned) {
+      console.warn(
+        JSON.stringify({
+          level: 'warn',
+          workerId,
+          jobId: job.id,
+          claimAttempt: job.attempts,
+          msg: 'Ignored late completion: claim ownership lost to another worker',
+        })
+      );
+    }
+  };
 
-async function processJob(job: ClaimedJob, env: AppEnv, emailSender: EmailSenderAdapter | null): Promise<void> {
   if (job.type === 'content.cache_refresh') {
-    // Public snapshot cache purge hook (CDN invalidation can be wired here when deployed).
-    console.log(JSON.stringify({ level: 'info', workerId, jobId: job.id, type: job.type, msg: 'Cache refresh acknowledged' }));
-    await finishJob(job.id, 'SUCCEEDED');
+    if (!env.CACHE_PURGE_WEBHOOK_URL) {
+      // No shared cache configured — retire legacy placeholder jobs honestly (BUG-08, A4.4).
+      await complete('DEAD', 'No CACHE_PURGE_WEBHOOK_URL configured.');
+      return;
+    }
+    const purge = await runCachePurge(env.CACHE_PURGE_WEBHOOK_URL, job.payload_json);
+    if (purge.ok) {
+      await complete('SUCCEEDED');
+      return;
+    }
+    const exhausted = job.attempts >= Math.min(job.max_attempts, env.WORKER_MAX_ATTEMPTS);
+    await complete(
+      !purge.retryable || exhausted ? 'DEAD' : 'FAILED',
+      purge.reason,
+      purge.retryable && !exhausted ? Math.min(300, 2 ** job.attempts * 5) : undefined
+    );
     return;
   }
 
@@ -70,7 +72,7 @@ async function processJob(job: ClaimedJob, env: AppEnv, emailSender: EmailSender
     job.type === 'leads.meeting_reminder'
   ) {
     if (!emailSender) {
-      await finishJob(job.id, 'FAILED', 'Email provider (RESEND_API_KEY / EMAIL_FROM) not configured.', 60);
+      await complete('FAILED', 'Email provider (RESEND_API_KEY / EMAIL_FROM) not configured.', 60);
       return;
     }
 
@@ -81,7 +83,7 @@ async function processJob(job: ClaimedJob, env: AppEnv, emailSender: EmailSender
         : env.SALES_INBOX_EMAIL ?? '';
 
     if (!to) {
-      await finishJob(job.id, 'DEAD', 'Missing recipient email address.');
+      await complete('DEAD', 'Missing recipient email address.');
       return;
     }
 
@@ -120,12 +122,14 @@ async function processJob(job: ClaimedJob, env: AppEnv, emailSender: EmailSender
       })
     );
 
-    await finishJob(job.id, outcome.nextStatus, outcome.errorMessage, outcome.retryDelaySeconds);
+    await complete(outcome.nextStatus, outcome.errorMessage, outcome.retryDelaySeconds);
     return;
   }
 
-  console.log(JSON.stringify({ level: 'warn', workerId, jobId: job.id, type: job.type, msg: 'No handler registered for job type; marking DEAD' }));
-  await finishJob(job.id, 'DEAD', `No handler registered for job type: ${job.type}`);
+  console.log(
+    JSON.stringify({ level: 'warn', workerId, jobId: job.id, type: job.type, msg: 'No handler registered; marking DEAD' })
+  );
+  await complete('DEAD', `No handler registered for job type: ${job.type}`);
 }
 
 async function sleep(ms: number): Promise<void> {
@@ -134,6 +138,7 @@ async function sleep(ms: number): Promise<void> {
 
 async function startWorker(): Promise<void> {
   const env = loadEnv();
+  const prisma = getPrismaClient();
   const emailSender: EmailSenderAdapter | null =
     env.RESEND_API_KEY && env.EMAIL_FROM
       ? createResendEmailSender({ apiKey: env.RESEND_API_KEY, from: env.EMAIL_FROM })
@@ -144,7 +149,9 @@ async function startWorker(): Promise<void> {
       level: 'info',
       workerId,
       pollMs: env.WORKER_POLL_INTERVAL_MS,
+      leaseSeconds: env.WORKER_LEASE_SECONDS,
       emailConfigured: Boolean(emailSender),
+      cachePurgeConfigured: Boolean(env.CACHE_PURGE_WEBHOOK_URL),
       msg: 'Worker started',
     })
   );
@@ -158,25 +165,40 @@ async function startWorker(): Promise<void> {
 
   while (!stopping) {
     try {
-      const job = await claimNextJob(env.WORKER_MAX_ATTEMPTS);
+      const reaped = await reapExhaustedExpiredJobs(prisma, env.WORKER_MAX_ATTEMPTS, env.WORKER_LEASE_SECONDS);
+      if (reaped > 0) {
+        console.warn(JSON.stringify({ level: 'warn', workerId, reaped, msg: 'Marked expired final-attempt jobs DEAD' }));
+      }
+
+      const job = await claimNextJob(prisma, workerId, env.WORKER_MAX_ATTEMPTS, env.WORKER_LEASE_SECONDS);
       if (!job) {
         await sleep(env.WORKER_POLL_INTERVAL_MS);
         continue;
       }
+
       try {
         await processJob(job, env, emailSender);
       } catch (err) {
         const exhausted = job.attempts >= Math.min(job.max_attempts, env.WORKER_MAX_ATTEMPTS);
         const delaySeconds = Math.min(300, 2 ** job.attempts * 5);
-        await finishJob(
-          job.id,
-          exhausted ? 'DEAD' : 'FAILED',
-          err instanceof Error ? err.message.slice(0, 500) : 'Unknown worker error',
-          exhausted ? undefined : delaySeconds
-        );
+        await finishClaimedJob(prisma, {
+          jobId: job.id,
+          workerId,
+          claimAttempt: job.attempts,
+          status: exhausted ? 'DEAD' : 'FAILED',
+          lastError: err instanceof Error ? err.message.slice(0, 500) : 'Unknown worker error',
+          retryDelaySeconds: exhausted ? undefined : delaySeconds,
+        });
       }
     } catch (err) {
-      console.error(JSON.stringify({ level: 'error', workerId, errName: err instanceof Error ? err.name : 'UnknownError', msg: 'Worker poll error' }));
+      console.error(
+        JSON.stringify({
+          level: 'error',
+          workerId,
+          errName: err instanceof Error ? err.name : 'UnknownError',
+          msg: 'Worker poll error',
+        })
+      );
       await sleep(env.WORKER_POLL_INTERVAL_MS);
     }
   }

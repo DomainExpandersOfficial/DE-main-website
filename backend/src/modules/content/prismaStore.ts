@@ -278,14 +278,16 @@ export function createPrismaContentStore(prisma: PrismaClient): ContentStore {
           },
         });
 
-        // Queue cache refresh in the same transaction (2D).
-        await tx.job.create({
-          data: {
-            type: 'content.cache_refresh',
-            payloadJson: { siteKey: input.siteKey, revisionId: published.id, revisionNumber: published.revisionNumber },
-            dedupeKey: `cache-refresh:${published.id}`,
-          },
-        });
+        // Only enqueue cache_refresh when a real CDN/cache invalidation target is configured (BUG-08, A4.4).
+        if (input.enqueueCacheRefresh) {
+          await tx.job.create({
+            data: {
+              type: 'content.cache_refresh',
+              payloadJson: { siteKey: input.siteKey, revisionId: published.id, revisionNumber: published.revisionNumber },
+              dedupeKey: `cache-refresh:${published.id}`,
+            },
+          });
+        }
 
         await tx.auditEvent.create({
           data: {
@@ -348,13 +350,15 @@ export function createPrismaContentStore(prisma: PrismaClient): ContentStore {
           },
         });
 
-        await tx.job.create({
-          data: {
-            type: 'content.cache_refresh',
-            payloadJson: { siteKey: input.siteKey, revisionId: restored.id, restoredFrom: source.id },
-            dedupeKey: `cache-refresh:${restored.id}`,
-          },
-        });
+        if (input.enqueueCacheRefresh) {
+          await tx.job.create({
+            data: {
+              type: 'content.cache_refresh',
+              payloadJson: { siteKey: input.siteKey, revisionId: restored.id, restoredFrom: source.id },
+              dedupeKey: `cache-refresh:${restored.id}`,
+            },
+          });
+        }
 
         await tx.auditEvent.create({
           data: {

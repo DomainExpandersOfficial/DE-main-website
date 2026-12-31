@@ -16,11 +16,15 @@ function createIdempotencyKey(): string {
   return `lead-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
+export interface EnquiryModalHandle {
+  updateServices(services: ServiceItem[], whatsappUrl: string): void;
+}
+
 /**
  * Mounts a written project enquiry modal keeping direct WhatsApp CTA available (Phase 3A–3C).
  * Reuses the same Idempotency-Key across retries of the same draft; rotates only after success.
  */
-export function initEnquiryModal(services: ServiceItem[], whatsappUrl: string): void {
+export function initEnquiryModal(services: ServiceItem[], whatsappUrl: string): EnquiryModalHandle {
   let idempotencyKey = createIdempotencyKey();
 
   const overlay = document.createElement('div');
@@ -46,7 +50,7 @@ export function initEnquiryModal(services: ServiceItem[], whatsappUrl: string): 
         <button type="button" data-close-enquiry aria-label="Close enquiry form" style="border:1px solid #d7e2dc;background:#fff;border-radius:8px;padding:6px 10px;cursor:pointer;">✕</button>
       </div>
       <p style="margin:0 0 16px;font-size:13px;line-height:1.5;color:#4a5a52;">
-        Prefer instant chat? <a href="${escapeHtml(whatsappUrl)}" target="_blank" rel="noopener noreferrer" style="color:#1b6a4d;font-weight:600;">Continue on WhatsApp ↗</a>
+        Prefer instant chat? <a data-enquiry-wa href="${escapeHtml(whatsappUrl)}" target="_blank" rel="noopener noreferrer" style="color:#1b6a4d;font-weight:600;">Continue on WhatsApp ↗</a>
       </p>
 
       <form id="deEnquiryForm" novalidate style="display:grid;gap:12px;">
@@ -262,4 +266,22 @@ export function initEnquiryModal(services: ServiceItem[], whatsappUrl: string): 
       submitBtn.textContent = prevText;
     }
   });
+
+  return {
+    /** Refreshes service options without clearing typed fields (A1.11). */
+    updateServices(nextServices: ServiceItem[], nextWhatsappUrl: string): void {
+      const select = form.elements.namedItem('serviceId') as HTMLSelectElement | null;
+      if (select) {
+        const previousValue = select.value;
+        select.innerHTML =
+          `<option value="">Select a service</option>` +
+          nextServices
+            .map((s) => `<option value="${escapeHtml(s.id)}">${escapeHtml(s.title)}</option>`)
+            .join('');
+        select.value = nextServices.some((s) => s.id === previousValue) ? previousValue : '';
+      }
+      const waLink = overlay.querySelector<HTMLAnchorElement>('[data-enquiry-wa]');
+      if (waLink) waLink.href = nextWhatsappUrl;
+    },
+  };
 }

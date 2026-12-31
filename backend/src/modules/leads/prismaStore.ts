@@ -169,6 +169,44 @@ export function createPrismaLeadsStore(prisma: PrismaClient): LeadsStore {
       return { leads, nextCursor: hasMore ? leads[leads.length - 1]!.id : null };
     },
 
+    async getLeadDetail(id: string) {
+      const lead = await prisma.lead.findUnique({
+        where: { id },
+        include: {
+          notes: { orderBy: { createdAt: 'desc' } },
+          followUps: { orderBy: { dueAt: 'asc' } },
+          events: { orderBy: { createdAt: 'desc' }, take: 50 },
+        },
+      });
+      if (!lead) return null;
+      return {
+        lead,
+        notes: lead.notes.map((n) => ({
+          id: n.id,
+          authorUserId: n.authorUserId,
+          body: n.body,
+          createdAt: n.createdAt,
+        })),
+        followUps: lead.followUps.map((f) => ({
+          id: f.id,
+          ownerUserId: f.ownerUserId,
+          dueAt: f.dueAt,
+          note: f.note,
+          completedAt: f.completedAt,
+          createdAt: f.createdAt,
+        })),
+        events: lead.events.map((e) => ({
+          id: e.id,
+          actorUserId: e.actorUserId,
+          eventType: e.eventType,
+          fromStage: e.fromStage,
+          toStage: e.toStage,
+          metadata: e.metadataJson,
+          createdAt: e.createdAt,
+        })),
+      };
+    },
+
     async findLeadById(id: string): Promise<LeadRecord | null> {
       return prisma.lead.findUnique({ where: { id } });
     },

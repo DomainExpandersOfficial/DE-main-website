@@ -286,6 +286,7 @@ export async function registerContentRoutes(
         revisionId: id,
         approverId: request.authUser!.id,
         requestId: request.id,
+        enqueueCacheRefresh: Boolean(env.CACHE_PURGE_WEBHOOK_URL),
       });
       if (!published) {
         throw new AppError(404, 'NOT_FOUND', 'Revision not found.');
@@ -312,6 +313,7 @@ export async function registerContentRoutes(
         revisionId: id,
         approverId: request.authUser!.id,
         requestId: request.id,
+        enqueueCacheRefresh: Boolean(env.CACHE_PURGE_WEBHOOK_URL),
       });
       if (!restored) {
         throw new AppError(404, 'NOT_FOUND', 'Source revision not found.');

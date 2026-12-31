@@ -10,6 +10,7 @@ function createMemoryIdentityStore() {
   const users = new Map([
     ['u-owner', { id: 'u-owner', authProviderSub: 'sub-owner', email: 'owner@de.test', displayName: 'Owner', status: 'ACTIVE', mfaEnabled: true, sessionVersion: 1, roles: ['owner'], orgIds: [], assignedProjectIds: [] }],
     ['u-sales', { id: 'u-sales', authProviderSub: 'sub-sales', email: 'sales@de.test', displayName: 'Sales', status: 'ACTIVE', mfaEnabled: false, sessionVersion: 1, roles: ['sales'], orgIds: [], assignedProjectIds: [] }],
+    ['u-sales2', { id: 'u-sales2', authProviderSub: 'sub-sales2', email: 'sales2@de.test', displayName: 'Sales 2', status: 'ACTIVE', mfaEnabled: false, sessionVersion: 1, roles: ['sales'], orgIds: [], assignedProjectIds: [] }],
     ['u-editor', { id: 'u-editor', authProviderSub: 'sub-editor', email: 'editor@de.test', displayName: 'Editor', status: 'ACTIVE', mfaEnabled: false, sessionVersion: 1, roles: ['editor'], orgIds: [], assignedProjectIds: [] }],
   ]);
   const sessions = new Map();
@@ -99,6 +100,11 @@ function createMemoryLeadsStore() {
       if (filters.restrictToOwnerId) arr = arr.filter((l) => l.ownerUserId === filters.restrictToOwnerId || l.ownerUserId === null);
       if (filters.stage) arr = arr.filter((l) => l.stage === filters.stage);
       return { leads: arr.slice(0, filters.limit), nextCursor: null };
+    },
+    async getLeadDetail(id) {
+      const lead = leads.get(id);
+      if (!lead) return null;
+      return { lead, notes: [{ id: 'note-1', authorUserId: 'u-sales', body: 'Called client', createdAt: new Date() }], followUps: [], events: [{ id: 'ev-1', actorUserId: null, eventType: 'lead.created', fromStage: null, toStage: 'NEW', metadata: null, createdAt: new Date() }] };
     },
     async findLeadById(id) { return leads.get(id) ?? null; },
     async updateLead(input) {
@@ -190,6 +196,7 @@ function cookieHeader(c) {
 function makeVerifier() {
   const map = new Map([
     ['tok-sales-valid', { sub: 'sub-sales', email: 'sales@de.test', mfaVerified: false }],
+    ['tok-sales2-valid', { sub: 'sub-sales2', email: 'sales2@de.test', mfaVerified: false }],
     ['tok-editor-valid', { sub: 'sub-editor', email: 'editor@de.test', mfaVerified: false }],
   ]);
   return { async verifyToken(t) { return map.get(t) ?? null; } };
@@ -306,6 +313,7 @@ test('3E–3G: CRM version check, LOST reason required, meeting reschedule cance
     const lead = Array.from(leadsStore.leads.values())[0];
 
     const sales = parseCookies(await app.inject({ method: 'POST', url: '/api/v1/auth/session', payload: { idToken: 'tok-sales-valid' } }));
+    const sales2 = parseCookies(await app.inject({ method: 'POST', url: '/api/v1/auth/session', payload: { idToken: 'tok-sales2-valid' } }));
     const editor = parseCookies(await app.inject({ method: 'POST', url: '/api/v1/auth/session', payload: { idToken: 'tok-editor-valid' } }));
 
     // Editor cannot read CRM leads
@@ -338,6 +346,20 @@ test('3E–3G: CRM version check, LOST reason required, meeting reschedule cance
       payload: { expectedVersion: 1, nextAction: 'Call back' },
     });
     assert.equal(stale.statusCode, 409);
+
+    // A3.3: GET /admin/leads/:id returns detail for owner sales, denies second salesperson (403)
+    const detailOk = await app.inject({ method: 'GET', url: `/api/v1/admin/leads/${lead.id}`, headers: { cookie: cookieHeader(sales) } });
+    assert.equal(detailOk.statusCode, 200);
+    assert.equal(detailOk.json().notes.length, 1);
+    const detailDenied = await app.inject({ method: 'GET', url: `/api/v1/admin/leads/${lead.id}`, headers: { cookie: cookieHeader(sales2) } });
+    assert.equal(detailDenied.statusCode, 403);
+    const patchDenied = await app.inject({
+      method: 'PATCH',
+      url: `/api/v1/admin/leads/${lead.id}`,
+      headers: { cookie: cookieHeader(sales2), 'x-csrf-token': sales2.de_csrf },
+      payload: { expectedVersion: 2, nextAction: 'Hijack' },
+    });
+    assert.equal(patchDenied.statusCode, 403);
 
     // Schedule meeting twice -> first reminder cancelled (DEAD), second PENDING
     await app.inject({

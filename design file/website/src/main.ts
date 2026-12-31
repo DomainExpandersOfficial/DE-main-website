@@ -1,21 +1,25 @@
 import { mountShell, type PageKey } from './layout';
-import { fetchPublicSiteWithFallback, loadCmsState } from './data/cmsStore';
+import { fetchPublicSiteWithFallback, loadInitialPublicSite, type CmsState } from './data/cmsStore';
 import { getTeamPhoto, loadTeamPhotoWithFallback, projectPhotoKey } from './data/imageStore';
 import { CONTACT, LEGAL_DOCS } from './data/siteData';
 import type { LegalDoc } from './types';
 import { computeRatingSummary, findAdvisorReply } from './utils/advisor';
 import { initEnquiryModal } from './utils/enquiryForm';
+import { resolveMediaDisplayUrl } from './utils/media';
 import { initOutboundTracking } from './utils/outbound';
 import { escapeHtml, waUrl, wireKeyboardTabs } from './utils/ui';
 
-const CMS = loadCmsState();
-const SERVICES = CMS.services;
-const PROJECTS = CMS.projects;
-const PIPELINE_STAGES = CMS.pipeline;
-const TEAM = CMS.team;
-const TESTIMONIALS = CMS.testimonials;
-const FAQS = CMS.faqs;
-const ADVISOR_KB = CMS.advisorKb;
+const initialPublic = loadInitialPublicSite();
+let currentPublicRevisionId: string | null = initialPublic.revision;
+let appliedSequence = 0;
+
+let SERVICES = initialPublic.state.services;
+let PROJECTS = initialPublic.state.projects;
+let PIPELINE_STAGES = initialPublic.state.pipeline;
+let TEAM = initialPublic.state.team;
+let TESTIMONIALS = initialPublic.state.testimonials;
+let FAQS = initialPublic.state.faqs;
+let ADVISOR_KB = initialPublic.state.advisorKb;
 
 let activeProjectIdx = 0;
 let activeStageIdx = 0;
@@ -174,6 +178,11 @@ function renderServices(filter: string = 'all'): void {
   if (!grid) return;
   const list = filter === 'all' ? SERVICES : SERVICES.filter((s) => s.id === filter);
 
+  if (list.length === 0) {
+    grid.innerHTML = `<div class="empty-state-msg">No services published yet.</div>`;
+    return;
+  }
+
   grid.innerHTML = list
     .map(
       (s) => `
@@ -269,12 +278,20 @@ async function renderProjectTrack(): Promise<void> {
   if (controls) controls.hidden = PROJECTS.length <= 1;
   activeProjectIdx = Math.max(0, Math.min(PROJECTS.length - 1, activeProjectIdx));
 
+  const seqAtStart = appliedSequence;
   const resolvedImages = await Promise.all(
     PROJECTS.map(async (p, i) => {
+      if (p.imageUrl) return p.imageUrl;
+      if (p.mediaId) {
+        const remoteUrl = await resolveMediaDisplayUrl(p.mediaId);
+        if (remoteUrl) return remoteUrl;
+      }
       const blob = await getTeamPhoto(projectPhotoKey(p.id, i)).catch(() => undefined);
-      return blob ? URL.createObjectURL(blob) : p.imageUrl;
+      return blob ? URL.createObjectURL(blob) : undefined;
     })
   );
+  // Ignore late image results from an older revision (A1.11).
+  if (seqAtStart !== appliedSequence) return;
 
   track.innerHTML = PROJECTS.map(
     (p, i) => {
@@ -614,12 +631,20 @@ async function renderTeam(): Promise<void> {
   const grid = document.getElementById('teamGrid');
   if (!grid) return;
 
+  const seqAtStart = appliedSequence;
   const resolvedPhotos = await Promise.all(
     TEAM.map(async (m, i) => {
+      if (m.photoUrl) return m.photoUrl;
+      if (m.mediaId) {
+        const remoteUrl = await resolveMediaDisplayUrl(m.mediaId);
+        if (remoteUrl) return remoteUrl;
+      }
       const blob = await loadTeamPhotoWithFallback(m, i).catch(() => undefined);
-      return blob ? URL.createObjectURL(blob) : m.photoUrl;
+      return blob ? URL.createObjectURL(blob) : undefined;
     })
   );
+  // Ignore late image results from an older revision (A1.11).
+  if (seqAtStart !== appliedSequence) return;
 
   grid.innerHTML = TEAM.map(
     (m, i) => {
@@ -1511,12 +1536,48 @@ document.addEventListener('DOMContentLoaded', () => {
   initOffscreenAnimationPause();
   initScrollReveal();
   initOutboundTracking();
-  initEnquiryModal(SERVICES, CONTACT.whatsappUrl);
+  const enquiryModal = initEnquiryModal(SERVICES, CONTACT.whatsappUrl);
 
-  // Refresh public collections from GET /api/v1/site when available; keep current snapshot on outage (2J).
-  void fetchPublicSiteWithFallback().then(({ source, state: fresh }) => {
+  /**
+   * Single updater for live published revisions (A1.9, A1.11).
+   * Compares revision IDs, updates all dependent renderers, clamps indices, and ignores stale responses.
+   */
+  function applyPublishedSite(fresh: CmsState, revisionId: string | null, seq: number): void {
+    if (seq < appliedSequence) return;
+    if (revisionId !== null && revisionId === currentPublicRevisionId) return;
+    appliedSequence = seq;
+    currentPublicRevisionId = revisionId;
+
+    SERVICES = fresh.services;
+    PROJECTS = fresh.projects;
+    PIPELINE_STAGES = fresh.pipeline;
+    TEAM = fresh.team;
+    TESTIMONIALS = fresh.testimonials;
+    FAQS = fresh.faqs;
+    ADVISOR_KB = fresh.advisorKb;
+
+    if (activeServiceFilter !== 'all' && !SERVICES.some((s) => s.id === activeServiceFilter)) {
+      activeServiceFilter = 'all';
+    }
+    activeProjectIdx = PROJECTS.length === 0 ? 0 : Math.max(0, Math.min(PROJECTS.length - 1, activeProjectIdx));
+    activeStageIdx = PIPELINE_STAGES.length === 0 ? 0 : Math.max(0, Math.min(PIPELINE_STAGES.length - 1, activeStageIdx));
+    activeReviewIdx = TESTIMONIALS.length === 0 ? 0 : Math.max(0, Math.min(TESTIMONIALS.length - 1, activeReviewIdx));
+
+    renderServiceTabs();
+    renderServices(activeServiceFilter);
+    void renderProjectTrack();
+    renderProjectsGrid();
+    renderPipeline();
+    void renderTeam();
+    renderReview();
+    renderFaqs();
+    enquiryModal.updateServices(SERVICES, CONTACT.whatsappUrl);
+  }
+
+  // Refresh public collections from GET /api/v1/site; retain approved snapshot on failure (A1.10).
+  const fetchSeq = appliedSequence + 1;
+  void fetchPublicSiteWithFallback().then(({ source, state: fresh, revision }) => {
     if (source !== 'api') return;
-    if (fresh.updatedAt === CMS.updatedAt) return;
-    window.dispatchEvent(new CustomEvent('de:site-updated', { detail: fresh }));
+    applyPublishedSite(fresh, revision, fetchSeq);
   });
 });

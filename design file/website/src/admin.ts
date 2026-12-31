@@ -1,6 +1,6 @@
 import {
+  fetchAdminDraftSite,
   getDefaultCmsState,
-  loadCmsState,
   resetCmsState,
   saveCmsState,
   type CmsState,
@@ -12,12 +12,13 @@ import {
   getTeamPhoto,
   loadTeamPhotoWithFallback,
   projectPhotoKey,
-  saveTeamPhoto,
   stableTeamPhotoKey,
   teamPhotoKey,
 } from './data/imageStore';
+import { createLeadsInbox, type LeadsInboxHandle } from './features/leads';
 import type { ServiceItem } from './types';
 import { ApiError, apiRequest, setUnauthorizedHandler } from './utils/api';
+import { blobToBase64, sha256BlobHex, uploadPublicImage } from './utils/media';
 import { escapeHtml, showToast } from './utils/ui';
 
 type TabKey =
@@ -39,16 +40,80 @@ const TAB_META: Record<TabKey, { title: string; eyebrow: string; addLabel: strin
   advisorKb: { title: 'Project Advisor Knowledge Base', eyebrow: 'COLLECTION // 07', addLabel: '+ Add Answer' },
 };
 
-let state: CmsState = loadCmsState();
+// Initial state is locked until GET /api/v1/admin/site returns the working server revision (A1.2, A1.3).
+let state: CmsState = getDefaultCmsState();
 let activeTab: TabKey = 'services';
 let dirty = false;
+const dirtyTabs = new Set<TabKey>();
+let draftLoading = false;
+let draftLoadFailed = false;
+let draftLoadedForUserId: string | null = null;
+let activeRevisionId: string | null = null;
+
+function markTabDirty(tab: TabKey = activeTab): void {
+  dirtyTabs.add(tab);
+  dirty = dirtyTabs.size > 0;
+  setStatus(`Unsaved (${dirtyTabs.size} tab${dirtyTabs.size === 1 ? '' : 's'})`, true);
+  syncActionButtons();
+}
+
+function clearTabDirty(tab: TabKey): void {
+  dirtyTabs.delete(tab);
+  dirty = dirtyTabs.size > 0;
+  syncActionButtons();
+}
+
+function setBanner(
+  kind: 'info' | 'error' | 'conflict' | null,
+  html: string
+): void {
+  const banner = document.getElementById('adminSyncBanner');
+  if (!banner) return;
+  if (!kind) {
+    banner.hidden = true;
+    banner.innerHTML = '';
+    return;
+  }
+  banner.hidden = false;
+  if (kind === 'error') {
+    banner.style.background = '#fef3f2';
+    banner.style.borderColor = '#fecdca';
+    banner.style.color = '#b42318';
+  } else if (kind === 'conflict') {
+    banner.style.background = '#fffaeb';
+    banner.style.borderColor = '#fedf89';
+    banner.style.color = '#93370d';
+  } else {
+    banner.style.background = '#f4faf6';
+    banner.style.borderColor = '#cde4d6';
+    banner.style.color = '#1c2a23';
+  }
+  banner.innerHTML = html;
+}
+
+function syncActionButtons(): void {
+  const saveBtn = document.getElementById('saveAllBtn') as HTMLButtonElement | null;
+  const addBtn = document.getElementById('addItemBtn') as HTMLButtonElement | null;
+  const publishBtn = document.getElementById('publishDraftBtn') as HTMLButtonElement | null;
+  const locked = draftLoading || draftLoadFailed;
+
+  if (saveBtn) saveBtn.disabled = locked;
+  if (addBtn) addBtn.disabled = locked;
+  if (publishBtn) {
+    const canPublish = Boolean(currentStaff?.permissions.includes('cms:publish'));
+    publishBtn.hidden = !canPublish;
+    // Block publishing while any collection has unsaved edits (A1.8).
+    publishBtn.disabled = locked || dirtyTabs.size > 0 || !currentDraftRevisionId;
+    publishBtn.title = dirtyTabs.size > 0 ? 'Save all edited tabs before publishing.' : '';
+  }
+}
 
 function setStatus(text: string, isDirty = false): void {
-  dirty = isDirty;
+  dirty = isDirty || dirtyTabs.size > 0;
   const el = document.getElementById('saveStatus');
   if (!el) return;
   el.textContent = text;
-  el.classList.toggle('is-dirty', isDirty);
+  el.classList.toggle('is-dirty', dirty);
 }
 
 function updateCounts(): void {
@@ -56,13 +121,6 @@ function updateCounts(): void {
     const el = document.getElementById(`count-${key}`);
     if (el) el.textContent = String(state[key].length);
   });
-}
-
-function persist(toastMsg = 'All changes saved live to browser storage.'): void {
-  state = saveCmsState(state);
-  updateCounts();
-  setStatus(`Saved ${new Date(state.updatedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`, false);
-  showToast(toastMsg);
 }
 
 function fieldInput(label: string, name: string, value: string, type = 'text'): string {
@@ -84,6 +142,9 @@ function fieldArea(label: string, name: string, value: string, rows = 3): string
 const photoPreviewUrls = new Map<number, string>();
 const projectPreviewUrls = new Map<number, string>();
 
+const teamUploadSeq = new Map<string, number>();
+const projectUploadSeq = new Map<string, number>();
+
 async function hydrateAdminTeamPhotos(): Promise<void> {
   for (const url of photoPreviewUrls.values()) {
     URL.revokeObjectURL(url);
@@ -92,6 +153,7 @@ async function hydrateAdminTeamPhotos(): Promise<void> {
 
   for (let i = 0; i < state.team.length; i += 1) {
     const m = state.team[i];
+    if (m.photoUrl) continue;
     const blob = await loadTeamPhotoWithFallback(m, i).catch(() => undefined);
     if (blob) {
       photoPreviewUrls.set(i, URL.createObjectURL(blob));
@@ -107,6 +169,7 @@ async function hydrateAdminProjectPhotos(): Promise<void> {
 
   for (let i = 0; i < state.projects.length; i += 1) {
     const p = state.projects[i];
+    if (p.imageUrl) continue;
     const blob = await getTeamPhoto(projectPhotoKey(p.id, i)).catch(() => undefined);
     if (blob) {
       projectPreviewUrls.set(i, URL.createObjectURL(blob));
@@ -324,29 +387,41 @@ function renderEditor(): void {
       state[activeTab].splice(idx, 1);
       renderEditor();
       updateCounts();
-      setStatus('Unsaved changes', true);
+      markTabDirty(activeTab);
     });
   });
 
-  // Per-member full-quality image upload & remove handlers (IndexedDB)
+  // Per-member image upload -> POST /admin/media -> presigned PUT -> /finalize (BUG-04, A2.2–A2.4)
   editor.querySelectorAll<HTMLInputElement>('[data-photo-idx]').forEach((fileInput) => {
     fileInput.addEventListener('change', async () => {
       const file = fileInput.files?.[0];
       const idx = Number(fileInput.dataset.photoIdx);
       const member = state.team[idx];
       if (!file || !member) return;
+      if (!member.id) {
+        member.id = `member-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      }
+      const memberId = member.id;
+      const nextSeq = (teamUploadSeq.get(memberId) ?? 0) + 1;
+      teamUploadSeq.set(memberId, nextSeq);
+
       try {
-        if (!member.id) {
-          member.id = `member-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-        }
-        await saveTeamPhoto(stableTeamPhotoKey(member, idx), file);
-        delete member.photoUrl;
+        showToast(`Uploading photo for ${member.name}…`);
+        const uploaded = await uploadPublicImage(file, 'team', memberId);
+        // Ignore stale upload completion if a newer selection started (A2.3).
+        if (teamUploadSeq.get(memberId) !== nextSeq) return;
+        const current = state.team.find((m) => m.id === memberId);
+        if (!current) return;
+        current.mediaId = uploaded.mediaId;
+        current.photoUrl = uploaded.url;
+        markTabDirty('team');
         await hydrateAdminTeamPhotos();
         renderEditor();
-        setStatus('Unsaved changes', true);
-        showToast(`Full-quality photo saved for ${member.name}.`);
-      } catch {
-        showToast('Could not save that image to browser storage.');
+        showToast(`Photo uploaded & verified for ${current.name}. Save tab to persist in draft.`);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Photo upload failed. Previous image kept.');
+      } finally {
+        fileInput.value = '';
       }
     });
   });
@@ -359,28 +434,41 @@ function renderEditor(): void {
       await deleteTeamPhoto(stableTeamPhotoKey(member, idx)).catch(() => undefined);
       await deleteTeamPhoto(teamPhotoKey(member.email, idx)).catch(() => undefined);
       delete member.photoUrl;
+      delete member.mediaId;
       await hydrateAdminTeamPhotos();
       renderEditor();
-      setStatus('Unsaved changes', true);
-      showToast(`Photo removed for ${member.name}.`);
+      markTabDirty('team');
+      showToast(`Photo reference removed for ${member.name}.`);
     });
   });
 
-  // Per-project full-quality image upload & remove handlers (IndexedDB)
+  // Per-project image upload -> POST /admin/media -> presigned PUT -> /finalize (BUG-04, A2.2–A2.4)
   editor.querySelectorAll<HTMLInputElement>('[data-project-photo-idx]').forEach((fileInput) => {
     fileInput.addEventListener('change', async () => {
       const file = fileInput.files?.[0];
       const idx = Number(fileInput.dataset.projectPhotoIdx);
       const project = state.projects[idx];
       if (!file || !project) return;
+      const projectId = project.id;
+      const nextSeq = (projectUploadSeq.get(projectId) ?? 0) + 1;
+      projectUploadSeq.set(projectId, nextSeq);
+
       try {
-        await saveTeamPhoto(projectPhotoKey(project.id, idx), file);
-        delete project.imageUrl;
+        showToast(`Uploading image for ${project.title}…`);
+        const uploaded = await uploadPublicImage(file, 'projects', projectId);
+        if (projectUploadSeq.get(projectId) !== nextSeq) return;
+        const current = state.projects.find((p) => p.id === projectId);
+        if (!current) return;
+        current.mediaId = uploaded.mediaId;
+        current.imageUrl = uploaded.url;
+        markTabDirty('projects');
         await hydrateAdminProjectPhotos();
         renderEditor();
-        showToast(`Full-quality image saved for ${project.title}.`);
-      } catch {
-        showToast('Could not save that image to browser storage.');
+        showToast(`Image uploaded & verified for ${current.title}. Save tab to persist in draft.`);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Image upload failed. Previous image kept.');
+      } finally {
+        fileInput.value = '';
       }
     });
   });
@@ -392,10 +480,11 @@ function renderEditor(): void {
       if (!project) return;
       await deleteTeamPhoto(projectPhotoKey(project.id, idx)).catch(() => undefined);
       delete project.imageUrl;
+      delete project.mediaId;
       await hydrateAdminProjectPhotos();
       renderEditor();
-      setStatus('Unsaved changes', true);
-      showToast(`Image removed for ${project.title}.`);
+      markTabDirty('projects');
+      showToast(`Image reference removed for ${project.title}.`);
     });
   });
 
@@ -424,7 +513,7 @@ function renderEditor(): void {
         target[field] = rawVal;
       }
 
-      setStatus('Unsaved changes', true);
+      markTabDirty(activeTab);
     });
   });
 }
@@ -492,7 +581,7 @@ function addNewItem(): void {
   }
   renderEditor();
   updateCounts();
-  setStatus('Unsaved changes', true);
+  markTabDirty(activeTab);
 }
 
 interface StaffProfile {
@@ -512,21 +601,24 @@ interface MeResponse {
 
 let currentStaff: StaffProfile | null = null;
 let currentDraftRevisionId: string | null = null;
+let leadsInbox: LeadsInboxHandle | null = null;
 
 function renderStaffBadge(user: StaffProfile | null): void {
   const pill = document.getElementById('staffIdentityPill');
-  const publishBtn = document.getElementById('publishDraftBtn') as HTMLButtonElement | null;
-  if (publishBtn) {
-    publishBtn.hidden = !user || !user.permissions.includes('cms:publish');
+  const salesBtn = document.getElementById('salesInboxTabBtn') as HTMLButtonElement | null;
+  if (salesBtn) {
+    salesBtn.hidden = !user || !user.permissions.includes('leads:read');
   }
   if (!pill) return;
   if (!user) {
     pill.hidden = true;
     pill.textContent = '';
+    syncActionButtons();
     return;
   }
   pill.hidden = false;
   pill.textContent = `${user.displayName} (${user.roles.join(', ')})`;
+  syncActionButtons();
 }
 
 /**
@@ -646,18 +738,111 @@ function initGate(onUnlock: (user: StaffProfile) => void): void {
   });
 }
 
+async function loadServerDraft(user: StaffProfile, forceReload = false): Promise<void> {
+  // Discard prior-user unsaved edits on account change (A1.4).
+  if (draftLoadedForUserId && draftLoadedForUserId !== user.id) {
+    dirtyTabs.clear();
+    dirty = false;
+    currentDraftRevisionId = null;
+    activeRevisionId = null;
+    forceReload = true;
+  }
+
+  // Keep unsaved in-memory edits on same-user reauth (A1.4).
+  if (!forceReload && draftLoadedForUserId === user.id && dirtyTabs.size > 0) {
+    setBanner(
+      'info',
+      `Re-authenticated. Your unsaved edits (${dirtyTabs.size} tab${dirtyTabs.size === 1 ? '' : 's'}) are preserved in memory.`
+    );
+    syncActionButtons();
+    return;
+  }
+
+  draftLoading = true;
+  draftLoadFailed = false;
+  syncActionButtons();
+  setBanner('info', 'Loading working draft from server…');
+
+  try {
+    const remote = await fetchAdminDraftSite();
+    draftLoadedForUserId = user.id;
+    activeRevisionId = remote.activeRevisionId;
+    currentDraftRevisionId = remote.revisionId;
+
+    if (!remote.content) {
+      // Confirmed empty site (no server revision yet) — allow explicit initial seed/save (A1.3).
+      state = getDefaultCmsState();
+      setBanner(
+        'info',
+        'No server revision exists yet. Review defaults and click <strong>Save Current Tab</strong> to create the initial draft.'
+      );
+      setStatus('Empty server site', false);
+    } else {
+      state = remote.content;
+      const revLabel = remote.revisionNumber !== null ? `rev-${remote.revisionNumber}` : 'draft';
+      const pubNote = remote.revisionId === remote.activeRevisionId ? 'Published' : 'Draft';
+      setBanner(null, '');
+      setStatus(`${pubNote} · ${revLabel}`, false);
+    }
+
+    dirtyTabs.clear();
+    dirty = false;
+    updateCounts();
+    renderEditor();
+  } catch (error) {
+    // NEVER replace a failed response with editable defaults (A1.3).
+    draftLoadFailed = true;
+    const msg = error instanceof ApiError ? error.message : 'Unable to load the server draft.';
+    setBanner(
+      'error',
+      `${escapeHtml(msg)} <button type="button" id="retryDraftLoadBtn" class="btn btn-sm admin-btn-outline" style="margin-left:8px;">Retry</button>`
+    );
+    setStatus('Load failed', false);
+    document.getElementById('retryDraftLoadBtn')?.addEventListener('click', () => {
+      void loadServerDraft(user, true);
+    });
+  } finally {
+    draftLoading = false;
+    syncActionButtons();
+  }
+}
+
+function summarizeItemDiff(
+  localItems: ({ id: string } & Record<string, unknown>)[],
+  serverItems: ({ id: string } & Record<string, unknown>)[]
+): string[] {
+  const byId = new Map(serverItems.map((it) => [it.id, it]));
+  const changed: string[] = [];
+  for (const item of localItems) {
+    const srv = byId.get(item.id);
+    if (!srv) {
+      changed.push(`+ ${item.id} (local only)`);
+    } else if (JSON.stringify(srv) !== JSON.stringify(item)) {
+      changed.push(`~ ${item.id} (differs from server)`);
+    }
+  }
+  for (const srv of serverItems) {
+    if (!localItems.some((it) => it.id === srv.id)) {
+      changed.push(`- ${srv.id} (added on server)`);
+    }
+  }
+  return changed.slice(0, 8);
+}
+
 let initialized = false;
 
 function startCms(user: StaffProfile): void {
   renderStaffBadge(user);
-  if (initialized) return;
+  if (initialized) {
+    void loadServerDraft(user, false);
+    return;
+  }
   initialized = true;
   updateCounts();
   void Promise.all([hydrateAdminTeamPhotos(), hydrateAdminProjectPhotos()]).then(() => {
-    if (activeTab === 'team') renderEditor();
+    if (activeTab === 'team' || activeTab === 'projects') renderEditor();
   });
-  renderEditor();
-  setStatus(`Saved ${new Date(state.updatedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`, false);
+  void loadServerDraft(user, true);
 
   document.getElementById('lockBtn')?.addEventListener('click', async () => {
     try {
@@ -682,83 +867,204 @@ function startCms(user: StaffProfile): void {
 
   document.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      document.querySelectorAll('[data-tab]').forEach((b) => b.classList.remove('active'));
+      document.querySelectorAll('[data-tab], [data-admin-view]').forEach((b) => b.classList.remove('active'));
       btn.classList.add('active');
+      const editorEl = document.getElementById('adminEditor');
+      const leadsEl = document.getElementById('leadsWorkspace');
+      const actionsEl = document.querySelector<HTMLElement>('.admin-workspace-actions');
+      if (editorEl) editorEl.hidden = false;
+      if (leadsEl) leadsEl.hidden = true;
+      if (actionsEl) actionsEl.hidden = false;
       activeTab = (btn.dataset.tab as TabKey) || 'services';
       renderEditor();
     });
   });
 
+  document.getElementById('salesInboxTabBtn')?.addEventListener('click', (e) => {
+    if (!currentStaff) return;
+    document.querySelectorAll('[data-tab], [data-admin-view]').forEach((b) => b.classList.remove('active'));
+    (e.currentTarget as HTMLButtonElement).classList.add('active');
+    const editorEl = document.getElementById('adminEditor');
+    const leadsEl = document.getElementById('leadsWorkspace');
+    const actionsEl = document.querySelector<HTMLElement>('.admin-workspace-actions');
+    const eyebrow = document.getElementById('workspaceEyebrow');
+    const title = document.getElementById('workspaceTitle');
+    if (editorEl) editorEl.hidden = true;
+    if (actionsEl) actionsEl.hidden = true;
+    if (eyebrow) eyebrow.textContent = 'SALES // CRM';
+    if (title) title.textContent = 'Enquiries & Sales Inbox';
+    if (leadsEl) {
+      leadsEl.hidden = false;
+      if (!leadsInbox) leadsInbox = createLeadsInbox(leadsEl);
+      leadsInbox.open(
+        currentStaff.permissions.includes('leads:write'),
+        currentStaff.permissions.includes('leads:convert'),
+        currentStaff.id
+      );
+    }
+  });
+
   document.getElementById('addItemBtn')?.addEventListener('click', addNewItem);
+  // Portable backup archive with actual image bytes + SHA-256 checksums (BUG-05, A2.5–A2.6)
   document.getElementById('exportPhotosBtn')?.addEventListener('click', async () => {
     try {
       const entries = await exportAllPhotos();
-      const summary = {
+      const photos: Record<string, unknown>[] = [];
+      const unreadable: string[] = [];
+
+      for (const entry of entries) {
+        try {
+          const [sha256, dataBase64] = await Promise.all([
+            sha256BlobHex(entry.blob),
+            blobToBase64(entry.blob),
+          ]);
+          const isProject = entry.key.startsWith('project:') || entry.key.startsWith('project-idx:');
+          photos.push({
+            key: entry.key,
+            ownerCollection: isProject ? 'projects' : 'team',
+            mimeType: entry.mimeType,
+            sizeBytes: entry.sizeBytes,
+            sha256,
+            dataBase64,
+          });
+        } catch {
+          unreadable.push(entry.key);
+        }
+      }
+
+      const archive = {
+        schemaVersion: 2,
+        status: unreadable.length === 0 ? 'complete' : 'incomplete',
         exportedAt: new Date().toISOString(),
         origin: window.location.origin,
-        count: entries.length,
-        photos: entries.map((e) => ({
-          key: e.key,
-          mimeType: e.mimeType,
-          sizeBytes: e.sizeBytes,
-        })),
+        counts: {
+          services: state.services.length,
+          projects: state.projects.length,
+          pipeline: state.pipeline.length,
+          team: state.team.length,
+          testimonials: state.testimonials.length,
+          faqs: state.faqs.length,
+          advisorKb: state.advisorKb.length,
+          photosExported: photos.length,
+          photosUnreadable: unreadable.length,
+        },
+        unreadableKeys: unreadable,
+        content: state,
+        photos,
       };
-      const blob = new Blob([JSON.stringify(summary, null, 2)], { type: 'application/json' });
+      const blob = new Blob([JSON.stringify(archive, null, 2)], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `domain-expanders-photos-manifest-${new Date().toISOString().slice(0, 10)}.json`;
+      a.download = `domain-expanders-backup-archive-${new Date().toISOString().slice(0, 10)}.json`;
       a.click();
       URL.revokeObjectURL(url);
-      showToast(`Exported manifest for ${entries.length} local photo(s).`);
+      showToast(
+        unreadable.length === 0
+          ? `Exported complete archive with ${photos.length} photo file(s) & checksums.`
+          : `Exported incomplete archive (${unreadable.length} unreadable file(s) flagged).`
+      );
     } catch {
-      showToast('Unable to export IndexedDB photos.');
+      showToast('Unable to export IndexedDB photo archive.');
     }
   });
 
   document.getElementById('publishDraftBtn')?.addEventListener('click', async () => {
+    if (!currentStaff) return;
+    if (dirtyTabs.size > 0) {
+      showToast('Save all unsaved tabs before publishing.');
+      return;
+    }
     if (!currentDraftRevisionId) {
       showToast('Save a draft to the server first before publishing.');
       return;
     }
+    const targetRevId = currentDraftRevisionId;
+    const publishBtn = document.getElementById('publishDraftBtn') as HTMLButtonElement | null;
+    if (publishBtn) publishBtn.disabled = true;
     try {
-      await apiRequest(`/admin/revisions/${encodeURIComponent(currentDraftRevisionId)}/publish`, {
+      await apiRequest(`/admin/revisions/${encodeURIComponent(targetRevId)}/publish`, {
         method: 'POST',
       });
-      setStatus('Published', false);
-      showToast('Revision published live.');
+      await loadServerDraft(currentStaff, true);
+      if (activeRevisionId === targetRevId) {
+        setStatus('Published', false);
+        showToast('Revision published live and verified.');
+      } else {
+        showToast('Publish sent — refreshed active pointer from server.');
+      }
     } catch (error) {
       showToast(error instanceof ApiError ? error.message : 'Unable to publish draft.');
+      // On timeout/unclear outcome, refresh server pointer before allowing retry (A1.8).
+      if (error instanceof ApiError && error.status === 0 && currentStaff) {
+        await loadServerDraft(currentStaff, true);
+      }
+    } finally {
+      syncActionButtons();
     }
   });
 
   document.getElementById('saveAllBtn')?.addEventListener('click', async () => {
-    if (!currentStaff) {
-      persist();
-      return;
+    if (!currentStaff || draftLoading || draftLoadFailed) return;
+    const tabToSave = activeTab;
+    const itemsToSave = structuredClone(state[tabToSave]);
+    const saveBtn = document.getElementById('saveAllBtn') as HTMLButtonElement | null;
+    if (saveBtn) {
+      saveBtn.disabled = true;
+      saveBtn.textContent = 'Saving…';
     }
     try {
-      const res = await apiRequest<{ revisionId: string }>(`/admin/${activeTab}`, {
+      const res = await apiRequest<{ revisionId: string; revisionNumber: number }>(`/admin/${tabToSave}`, {
         method: 'PUT',
         body: {
           baseRevision: currentDraftRevisionId,
-          items: state[activeTab],
-          changeSummary: `Saved ${activeTab} from Admin Studio`,
+          items: itemsToSave,
+          changeSummary: `Saved ${tabToSave} from Admin Studio`,
         },
       });
       currentDraftRevisionId = res.revisionId;
-      state = saveCmsState(state);
-      updateCounts();
-      setStatus('Draft saved', false);
-      showToast(`Saved ${TAB_META[activeTab].title} as a draft revision.`);
+      clearTabDirty(tabToSave);
+      setBanner(null, '');
+      setStatus(`Draft saved · rev-${res.revisionNumber}`, dirtyTabs.size > 0);
+      showToast(`Saved ${TAB_META[tabToSave].title} as draft rev-${res.revisionNumber}.`);
     } catch (error) {
       if (error instanceof ApiError && error.status === 409) {
-        setStatus('Conflict — refresh draft', true);
-        showToast('Another editor updated this collection. Refresh before resubmitting.');
+        // Keep local edits intact, fetch latest working draft, and show diff options (A1.7).
+        const latest = await fetchAdminDraftSite().catch(() => null);
+        const serverItems = (latest?.content?.[tabToSave] ?? []) as unknown as ({ id: string } & Record<string, unknown>)[];
+        const diffLines = summarizeItemDiff(
+          itemsToSave as unknown as ({ id: string } & Record<string, unknown>)[],
+          serverItems
+        );
+        const diffHtml = diffLines.length
+          ? `<ul style="margin:6px 0 8px 18px;padding:0;">${diffLines.map((l) => `<li>${escapeHtml(l)}</li>`).join('')}</ul>`
+          : '';
+        setBanner(
+          'conflict',
+          `<strong>Save conflict (409):</strong> Another editor updated the draft before you saved. Your local edits are still intact.${diffHtml}` +
+            `<button type="button" id="conflictReloadBtn" class="btn btn-sm admin-btn-outline" style="margin-right:8px;">Reload Server Draft</button>` +
+            `<button type="button" id="conflictReapplyBtn" class="btn btn-sm btn-primary">Reapply My Edits on Latest</button>`
+        );
+        setStatus('Conflict — review changes', true);
+        document.getElementById('conflictReloadBtn')?.addEventListener('click', () => {
+          if (currentStaff) void loadServerDraft(currentStaff, true);
+        });
+        document.getElementById('conflictReapplyBtn')?.addEventListener('click', () => {
+          if (!latest?.revisionId) return;
+          if (!window.confirm('Reapply your local tab changes on top of the latest server revision?')) return;
+          currentDraftRevisionId = latest.revisionId;
+          setBanner('info', `Base updated to latest draft. Click <strong>Save Current Tab</strong> to submit your edits.`);
+          setStatus('Ready to resubmit', true);
+        });
         return;
       }
-      // Keep local edits safe and surface clearly when backend storage is not wired yet.
-      persist('Saved locally (server draft sync unavailable).');
+      const msg = error instanceof ApiError ? error.message : 'Server draft save failed.';
+      setBanner('error', `${escapeHtml(msg)} Your edits remain safely in memory.`);
+      setStatus('Save failed (edits kept)', true);
+      showToast(msg);
+    } finally {
+      if (saveBtn) saveBtn.textContent = 'Save Current Tab';
+      syncActionButtons();
     }
   });
 

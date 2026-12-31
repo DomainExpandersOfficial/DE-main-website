@@ -118,12 +118,14 @@ export interface ContentStore {
     revisionId: string;
     approverId: string;
     requestId: string;
+    enqueueCacheRefresh?: boolean;
   }): Promise<RevisionRecord | null>;
   restoreRevision(input: {
     siteKey: string;
     revisionId: string;
     approverId: string;
     requestId: string;
+    enqueueCacheRefresh?: boolean;
   }): Promise<RevisionRecord | null>;
   createPendingMedia(input: {
     visibility: MediaVisibility;

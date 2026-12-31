@@ -120,3 +120,59 @@ test('FE-13: built dist/ contains all 7 HTML pages with stylesheet links', () =>
     assert.match(head, /rel="stylesheet"[^>]*href="\/assets\/style-[^"]+\.css"/, `dist/${page} must link built CSS in <head>`);
   }
 });
+
+test('A1 / BUG-01: main.ts applies published revision without dead de:site-updated event and handles empty services', () => {
+  const main = read('src/main.ts');
+  const cmsStore = read('src/data/cmsStore.ts');
+  assert.doesNotMatch(main, /de:site-updated/);
+  assert.match(main, /function applyPublishedSite\(/);
+  assert.match(main, /No services published yet\./);
+  assert.match(main, /enquiryModal\.updateServices\(/);
+  assert.match(main, /loadInitialPublicSite\(\)/);
+  assert.doesNotMatch(main, /loadCmsState\(\)/);
+  assert.match(cmsStore, /export async function fetchAdminDraftSite\(/);
+  assert.match(cmsStore, /export function loadInitialPublicSite\(/);
+});
+
+test('A1 / BUG-02 & BUG-03: admin.ts loads server draft, blocks publish while dirty, and handles 409 diff', () => {
+  const admin = read('src/admin.ts');
+  assert.doesNotMatch(admin, /let state:\s*CmsState\s*=\s*loadCmsState\(\)/);
+  assert.match(admin, /fetchAdminDraftSite\(\)/);
+  assert.match(admin, /const dirtyTabs = new Set<TabKey>\(\)/);
+  assert.match(admin, /dirtyTabs\.size > 0/);
+  assert.match(admin, /conflictReloadBtn/);
+  assert.match(admin, /conflictReapplyBtn/);
+  assert.match(admin, /retryDraftLoadBtn/);
+});
+
+test('A2 / BUG-04 & BUG-05: admin uploads via presigned PUT without cookies and exports full photo archive', () => {
+  const types = read('src/types.ts');
+  const media = read('src/utils/media.ts');
+  const admin = read('src/admin.ts');
+  assert.match(types, /export interface ProjectItem\s*\{[\s\S]*?mediaId\?:\s*string;/);
+  assert.match(types, /export interface TeamMember\s*\{[\s\S]*?mediaId\?:\s*string;/);
+  assert.match(media, /credentials:\s*'omit'/);
+  assert.match(media, /\/finalize/);
+  assert.doesNotMatch(admin, /saveTeamPhoto\(/);
+  assert.match(admin, /uploadPublicImage\(/);
+  assert.match(admin, /teamUploadSeq/);
+  assert.match(admin, /projectUploadSeq/);
+  assert.match(admin, /dataBase64/);
+  assert.match(admin, /sha256BlobHex/);
+  assert.match(admin, /unreadable\.length === 0 \? 'complete' : 'incomplete'/);
+});
+
+test('A3 / BUG-07: Sales Inbox UI connects leads list, detail, metrics, jobs, and role gate', () => {
+  const leadsUi = read('src/features/leads.ts');
+  const adminHtml = read('admin.html');
+  const admin = read('src/admin.ts');
+  assert.match(adminHtml, /id="salesInboxTabBtn"/);
+  assert.match(adminHtml, /id="leadsWorkspace"/);
+  assert.match(admin, /createLeadsInbox\(/);
+  assert.match(leadsUi, /\/admin\/leads\?/);
+  assert.match(leadsUi, /\/admin\/leads\/metrics/);
+  assert.match(leadsUi, /\/admin\/jobs/);
+  assert.match(leadsUi, /expectedVersion/);
+  assert.match(leadsUi, /\/convert/);
+  assert.match(leadsUi, /listController\?\.abort\(\)/);
+});

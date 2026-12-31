@@ -162,6 +162,37 @@ export async function registerLeadsRoutes(
     }
   );
 
+  async function ensureLeadScope(leadId: string, user: { id: string; roles: string[] }): Promise<void> {
+    const isPrivileged = user.roles.includes('owner') || user.roles.includes('admin');
+    if (isPrivileged) return;
+    const existing = await leadsStore.findLeadById(leadId);
+    if (!existing) throw new AppError(404, 'NOT_FOUND', 'Lead not found.');
+    if (existing.ownerUserId && existing.ownerUserId !== user.id) {
+      throw new AppError(403, 'FORBIDDEN', 'You do not have permission to access this lead.');
+    }
+  }
+
+  app.get(
+    '/api/v1/admin/leads/:id',
+    {
+      preHandler: requirePermission('leads:read'),
+      schema: { tags: ['leads'], summary: 'Read lead detail with notes, follow-ups, and event history' },
+    },
+    async (request) => {
+      const { id } = z.object({ id: z.string().min(1) }).parse(request.params);
+      const detail = await leadsStore.getLeadDetail(id);
+      if (!detail) throw new AppError(404, 'NOT_FOUND', 'Lead not found.');
+
+      const user = request.authUser!;
+      const isPrivileged = user.roles.includes('owner') || user.roles.includes('admin');
+      if (!isPrivileged && detail.lead.ownerUserId && detail.lead.ownerUserId !== user.id) {
+        throw new AppError(403, 'FORBIDDEN', 'You do not have permission to view this lead.');
+      }
+
+      return detail;
+    }
+  );
+
   app.patch(
     '/api/v1/admin/leads/:id',
     {
@@ -170,6 +201,7 @@ export async function registerLeadsRoutes(
     },
     async (request, reply) => {
       const { id } = z.object({ id: z.string().min(1) }).parse(request.params);
+      await ensureLeadScope(id, request.authUser!);
       const body = updateLeadSchema.parse(request.body);
 
       const result = await leadsStore.updateLead({
@@ -207,6 +239,7 @@ export async function registerLeadsRoutes(
     },
     async (request, reply) => {
       const { id } = z.object({ id: z.string().min(1) }).parse(request.params);
+      await ensureLeadScope(id, request.authUser!);
       const body = addNoteSchema.parse(request.body);
       const note = await leadsStore.addNote({
         leadId: id,
@@ -226,6 +259,7 @@ export async function registerLeadsRoutes(
     },
     async (request, reply) => {
       const { id } = z.object({ id: z.string().min(1) }).parse(request.params);
+      await ensureLeadScope(id, request.authUser!);
       const body = addFollowUpSchema.parse(request.body);
       const followUp = await leadsStore.addFollowUp({
         leadId: id,
@@ -246,6 +280,7 @@ export async function registerLeadsRoutes(
     },
     async (request) => {
       const { id } = z.object({ id: z.string().min(1) }).parse(request.params);
+      await ensureLeadScope(id, request.authUser!);
       const body = scheduleMeetingSchema.parse(request.body);
       const lead = await leadsStore.scheduleMeeting({
         leadId: id,
@@ -266,6 +301,7 @@ export async function registerLeadsRoutes(
     },
     async (request) => {
       const { id } = z.object({ id: z.string().min(1) }).parse(request.params);
+      await ensureLeadScope(id, request.authUser!);
       const result = await leadsStore.convertLeadOnce({
         leadId: id,
         actorUserId: request.authUser!.id,

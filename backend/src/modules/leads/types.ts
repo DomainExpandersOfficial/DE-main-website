@@ -83,6 +83,13 @@ export interface LeadListFilters {
   restrictToOwnerId?: string;
 }
 
+export interface LeadDetailResult {
+  lead: LeadRecord;
+  notes: { id: string; authorUserId: string; body: string; createdAt: Date }[];
+  followUps: { id: string; ownerUserId: string; dueAt: Date; note: string; completedAt: Date | null; createdAt: Date }[];
+  events: { id: string; actorUserId: string | null; eventType: string; fromStage: LeadStage | null; toStage: LeadStage | null; metadata: unknown; createdAt: Date }[];
+}
+
 export interface LeadsStore {
   createLeadAtomic(input: {
     data: CreateLeadInput;
@@ -90,6 +97,7 @@ export interface LeadsStore {
     payloadFingerprint: string;
   }): Promise<CreateLeadResult>;
   listLeads(filters: LeadListFilters): Promise<{ leads: LeadRecord[]; nextCursor: string | null }>;
+  getLeadDetail(id: string): Promise<LeadDetailResult | null>;
   findLeadById(id: string): Promise<LeadRecord | null>;
   updateLead(input: {
     leadId: string;

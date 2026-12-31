@@ -107,6 +107,9 @@
         <button type="button" class="admin-tab" data-tab="advisorKb">
           <span>Advisor KB</span><strong id="count-advisorKb">7</strong>
         </button>
+        <button type="button" class="admin-tab" id="salesInboxTabBtn" data-admin-view="leads" hidden>
+          <span>Sales Inbox</span><strong>CRM</strong>
+        </button>
       </nav>
     </aside>
 
@@ -119,11 +122,14 @@
         <div class="admin-workspace-actions">
           <button type="button" class="btn btn-sm admin-btn-outline" id="addItemBtn">+ Add Item</button>
           <button type="button" class="btn btn-sm admin-btn-outline" id="publishDraftBtn" hidden>Publish Draft</button>
-          <button type="button" class="btn btn-primary btn-sm" id="saveAllBtn">Save Changes</button>
+          <button type="button" class="btn btn-primary btn-sm" id="saveAllBtn">Save Current Tab</button>
         </div>
       </div>
 
+      <div id="adminSyncBanner" role="status" aria-live="polite" hidden style="margin:0 0 16px;padding:12px 14px;border-radius:10px;border:1px solid #d5e2db;background:#f4faf6;font-size:13px;line-height:1.45;"></div>
+
       <div id="adminEditor" class="admin-editor"></div>
+      <div id="leadsWorkspace" hidden></div>
     </section>
   </main>
   </div>

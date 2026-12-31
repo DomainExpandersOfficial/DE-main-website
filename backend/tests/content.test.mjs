@@ -193,7 +193,9 @@ function createMemoryContentStore(initialContent) {
       target.approvedAt = new Date();
       activeId = target.id;
       draftId = target.id;
-      jobs.push({ type: 'content.cache_refresh', revisionId: target.id });
+      if (input.enqueueCacheRefresh) {
+        jobs.push({ type: 'content.cache_refresh', revisionId: target.id });
+      }
       return target;
     },
     async restoreRevision(input) {
@@ -206,7 +208,9 @@ function createMemoryContentStore(initialContent) {
       revisions.set(id, rev);
       activeId = id;
       draftId = id;
-      jobs.push({ type: 'content.cache_refresh', revisionId: id });
+      if (input.enqueueCacheRefresh) {
+        jobs.push({ type: 'content.cache_refresh', revisionId: id });
+      }
       return rev;
     },
     async createPendingMedia(input) {
@@ -373,7 +377,8 @@ test('2B–2D: conflicting drafts return 409; publish requires admin+MFA; restor
     });
     assert.equal(admPub.statusCode, 200);
     assert.equal((await app.inject({ method: 'GET', url: '/api/v1/site' })).json().services[0].title, 'EDITOR 1 TITLE');
-    assert.equal(contentStore.jobs.length, 1);
+    // BUG-08 / A4.4: no dummy cache_refresh job queued when CACHE_PURGE_WEBHOOK_URL is unset
+    assert.equal(contentStore.jobs.length, 0);
 
     // Restore rev-1 -> creates NEW rev-3 with INITIAL TITLE (immutable history)
     const restore = await app.inject({

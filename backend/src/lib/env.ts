@@ -20,6 +20,8 @@ const envSchema = z.object({
     .transform((v) => v === 'true'),
   WORKER_POLL_INTERVAL_MS: z.coerce.number().int().min(250).max(60000).default(2000),
   WORKER_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(20).default(5),
+  WORKER_LEASE_SECONDS: z.coerce.number().int().min(10).max(600).default(60),
+  CACHE_PURGE_WEBHOOK_URL: z.string().url().optional(),
   SESSION_COOKIE_NAME: z.string().min(1).default('de_session'),
   CSRF_COOKIE_NAME: z.string().min(1).default('de_csrf'),
   SESSION_TTL_HOURS: z.coerce.number().int().min(1).max(720).default(24),

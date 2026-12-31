@@ -52,11 +52,11 @@ export function initEnquiryModal(services: ServiceItem[], whatsappUrl: string): 
       <form id="deEnquiryForm" novalidate style="display:grid;gap:12px;">
         <label style="display:grid;gap:4px;font-size:13px;font-weight:600;">
           Your Name *
-          <input name="name" required maxlength="120" style="padding:10px 12px;border:1px solid #cfd9d3;border-radius:8px;font:inherit;" />
+          <input name="name" autocomplete="name" required maxlength="120" style="padding:10px 12px;border:1px solid #cfd9d3;border-radius:8px;font:inherit;" />
           <small data-err="name" style="color:#b42318;font-weight:500;" hidden></small>
         </label>
 
-        <div style="display:grid;grid-template-columns:140px 1fr;gap:8px;">
+        <div style="display:grid;grid-template-columns:140px 1fr;gap:8px;align-items:start;">
           <label style="display:grid;gap:4px;font-size:13px;font-weight:600;">
             Contact Via *
             <select name="contactMethod" style="padding:10px 8px;border:1px solid #cfd9d3;border-radius:8px;font:inherit;background:#fff;">
@@ -67,7 +67,7 @@ export function initEnquiryModal(services: ServiceItem[], whatsappUrl: string): 
           </label>
           <label style="display:grid;gap:4px;font-size:13px;font-weight:600;">
             Email or Phone *
-            <input name="contactValue" required maxlength="254" placeholder="you@company.com" style="padding:10px 12px;border:1px solid #cfd9d3;border-radius:8px;font:inherit;" />
+            <input name="contactValue" autocomplete="email" required maxlength="254" placeholder="you@company.com" style="padding:10px 12px;border:1px solid #cfd9d3;border-radius:8px;font:inherit;" />
             <small data-err="contactValue" style="color:#b42318;font-weight:500;" hidden></small>
           </label>
         </div>
@@ -82,7 +82,7 @@ export function initEnquiryModal(services: ServiceItem[], whatsappUrl: string): 
           </label>
           <label style="display:grid;gap:4px;font-size:13px;font-weight:600;">
             Company (optional)
-            <input name="company" maxlength="160" style="padding:10px 12px;border:1px solid #cfd9d3;border-radius:8px;font:inherit;" />
+            <input name="company" autocomplete="organization" maxlength="160" style="padding:10px 12px;border:1px solid #cfd9d3;border-radius:8px;font:inherit;" />
           </label>
         </div>
 
@@ -99,7 +99,7 @@ export function initEnquiryModal(services: ServiceItem[], whatsappUrl: string): 
 
         <label style="display:grid;gap:4px;font-size:13px;font-weight:600;">
           Reference URL (optional)
-          <input name="referenceUrl" maxlength="512" placeholder="https://" style="padding:10px 12px;border:1px solid #cfd9d3;border-radius:8px;font:inherit;" />
+          <input name="referenceUrl" autocomplete="url" maxlength="512" placeholder="https://" style="padding:10px 12px;border:1px solid #cfd9d3;border-radius:8px;font:inherit;" />
           <small data-err="referenceUrl" style="color:#b42318;font-weight:500;" hidden></small>
         </label>
 
@@ -192,6 +192,37 @@ export function initEnquiryModal(services: ServiceItem[], whatsappUrl: string): 
     for (const key of optionalKeys) {
       const val = String(fd.get(key) ?? '').trim();
       if (val) body[key] = val;
+    }
+
+    const setFieldErr = (field: string, msg: string) => {
+      const slot = overlay.querySelector<HTMLElement>(`[data-err="${field}"]`);
+      if (slot) {
+        slot.textContent = msg;
+        slot.hidden = false;
+      }
+    };
+
+    let hasClientErr = false;
+    if (String(body.name).length < 2) {
+      setFieldErr('name', 'Please enter your name.');
+      hasClientErr = true;
+    }
+    if (String(body.contactValue).length < 3) {
+      setFieldErr('contactValue', 'Please enter your email or phone number.');
+      hasClientErr = true;
+    }
+    if (String(body.brief).length < 10) {
+      setFieldErr('brief', 'Please share a short project brief (min 10 chars).');
+      hasClientErr = true;
+    }
+    if (!body.privacyAccepted) {
+      setFieldErr('privacyAccepted', 'Please confirm how we may use your contact details.');
+      hasClientErr = true;
+    }
+    if (hasClientErr) {
+      errBox.textContent = 'Please check the highlighted fields and try again.';
+      errBox.hidden = false;
+      return;
     }
 
     submitBtn.disabled = true;

@@ -575,6 +575,7 @@ function initGate(onUnlock: (user: StaffProfile) => void): void {
   };
 
   setUnauthorizedHandler(() => {
+    if (!currentStaff) return;
     showGatePreservingEdits('Your session expired or was revoked.');
   });
 

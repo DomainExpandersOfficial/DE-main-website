@@ -24,7 +24,7 @@ export const createLeadSchema = z
   .object({
     name: z.string().trim().min(2, 'Please enter your name.').max(120),
     contactMethod: z.enum(CONTACT_METHODS),
-    contactValue: z.string().trim().min(3).max(254),
+    contactValue: z.string().trim().min(3, 'Please enter your email or phone number.').max(254),
     serviceId: stableIdSchema.optional(),
     company: z.string().trim().max(160).optional(),
     budgetRange: z.string().trim().max(80).optional(),

@@ -797,14 +797,49 @@ export async function acquireBackupLock(input: {
   return res.value;
 }
 
-export async function verifyBackupLockOwnership(rootDir: string, ownerToken: string): Promise<boolean> {
+function isLockHeldByOwner(value: unknown, ownerToken: string, nowMs: number): value is BackupLockRecord {
+  if (!isValidLockRecord(value)) return false;
+  if (value.ownerToken !== ownerToken) return false;
+  const expiresMs = Date.parse(value.leaseExpiresAt);
+  // Strictly earlier than expiry: at T === leaseExpiresAt the lease is expired (R6-01).
+  return Number.isFinite(expiresMs) && nowMs < expiresMs;
+}
+
+export async function verifyBackupLockOwnership(
+  rootDir: string,
+  ownerToken: string,
+  nowFn: () => Date = () => new Date()
+): Promise<boolean> {
   const lockPath = path.join(rootDir, 'backup.lock');
   try {
     const parsed = JSON.parse(await fs.readFile(lockPath, 'utf8'));
-    return isValidLockRecord(parsed) && parsed.ownerToken === ownerToken;
+    return isLockHeldByOwner(parsed, ownerToken, nowFn().getTime());
   } catch {
     return false;
   }
+}
+
+async function withVerifiedBackupLock<T>(
+  rootDir: string,
+  ownerToken: string,
+  nowFn: () => Date,
+  fn: () => Promise<T>
+): Promise<{ ok: true; value: T } | { ok: false }> {
+  const lockPath = path.join(rootDir, 'backup.lock');
+  const res = await withLockMutex(rootDir, nowFn, async () => {
+    let parsed: unknown = null;
+    try {
+      parsed = JSON.parse(await fs.readFile(lockPath, 'utf8'));
+    } catch {
+      return { ok: false as const };
+    }
+    if (!isLockHeldByOwner(parsed, ownerToken, nowFn().getTime())) {
+      return { ok: false as const };
+    }
+    const value = await fn();
+    return { ok: true as const, value };
+  });
+  return res.ok ? res.value : { ok: false };
 }
 
 export async function renewBackupLock(input: {
@@ -824,10 +859,10 @@ export async function renewBackupLock(input: {
     } catch {
       return false;
     }
-    if (!isValidLockRecord(parsed) || parsed.ownerToken !== input.ownerToken) {
+    const now = nowFn();
+    if (!isLockHeldByOwner(parsed, input.ownerToken, now.getTime())) {
       return false;
     }
-    const now = nowFn();
     const renewed: BackupLockRecord = {
       ...parsed,
       heartbeatAt: now.toISOString(),
@@ -1183,9 +1218,8 @@ export async function runPersistentBackupCycle(input: {
       await input.onBeforeFinalize({ ownerToken, cycleId, rootDir });
     }
 
-    // R5-02 (03): Reject final manifest publication if this owner lost its lease!
-    const stillOwned = !leaseLost && (await verifyBackupLockOwnership(rootDir, ownerToken));
-    if (!stillOwned) {
+    // R5-02 / R6-01: Reject final manifest publication if lease expired OR ownership was lost!
+    const buildLeaseLostResult = async () => {
       const alert = await sendBackupFailureAlert(
         input.alertWebhookUrl,
         {
@@ -1198,7 +1232,7 @@ export async function runPersistentBackupCycle(input: {
         fetchFn
       );
       return {
-        status: 'lease_lost',
+        status: 'lease_lost' as const,
         cycleId,
         startedAt,
         finishedAt: nowFn().toISOString(),
@@ -1209,6 +1243,10 @@ export async function runPersistentBackupCycle(input: {
         latestVerifiedRunIds: existingLatest.runIds,
         recoveredFromOwnerToken: lockResult.recoveredFromOwnerToken,
       };
+    };
+
+    if (leaseLost || !(await verifyBackupLockOwnership(rootDir, ownerToken, nowFn))) {
+      return buildLeaseLostResult();
     }
 
     if (!allComplete) {
@@ -1230,16 +1268,22 @@ export async function runPersistentBackupCycle(input: {
     } else {
       latestVerifiedRunIds = records.map((r) => r.runId);
       const finishedIso = nowFn().toISOString();
-      await atomicWriteJson(latestPath, {
-        updatedAt: finishedIso,
-        cycleId,
-        runIds: latestVerifiedRunIds,
+      // R6-01 (03): Recheck valid unexpired lease INSIDE the mutex critical section for final rename!
+      const published = await withVerifiedBackupLock(rootDir, ownerToken, nowFn, async () => {
+        await atomicWriteJson(latestPath, {
+          updatedAt: finishedIso,
+          cycleId,
+          runIds: latestVerifiedRunIds,
+        });
+        const currentLockState = await readLockState(rootDir);
+        await atomicWriteJson(lockStatePath, {
+          ...currentLockState,
+          lastVerifiedAt: finishedIso,
+        });
       });
-      const currentLockState = await readLockState(rootDir);
-      await atomicWriteJson(lockStatePath, {
-        ...currentLockState,
-        lastVerifiedAt: finishedIso,
-      });
+      if (!published.ok) {
+        return buildLeaseLostResult();
+      }
 
       // Safe retention pruning ONLY after a complete verified cycle (3.4).
       const retentionDays = input.retentionDays ?? 30;
@@ -1520,8 +1564,8 @@ export async function reclaimUnusedBackupObjects(input: {
     const failedKeys: { backupKey: string; error: string }[] = [];
 
     if (!dryRun && eligibleFiles.length > 0) {
-      // Recheck lock ownership AND refresh retained set right before deleting!
-      const stillOwned = await verifyBackupLockOwnership(rootDir, ownerToken);
+      // R6-01: Recheck valid unexpired lease inside mutex & refresh retained set right before deleting!
+      const stillOwned = await verifyBackupLockOwnership(rootDir, ownerToken, nowFn);
       if (!stillOwned) {
         return {
           status: 'aborted',
@@ -1579,7 +1623,26 @@ export async function reclaimUnusedBackupObjects(input: {
             exclusions.push({ backupKey: file.relKey, reason: 'symlink' });
             continue;
           }
-          await fs.unlink(resolved);
+          // R6-01 (03): Coordinate bounded delete with the exact same mutex + expiry check!
+          const deleted = await withVerifiedBackupLock(rootDir, ownerToken, nowFn, async () => {
+            await fs.unlink(resolved);
+          });
+          if (!deleted.ok) {
+            return {
+              status: 'aborted',
+              dryRun,
+              reason: 'lease_lost_during_delete',
+              retainedSnapshotCount: initialSet.retainedSnapshotCount,
+              retainedReferenceCount: initialSet.referencedKeys.size,
+              candidates,
+              candidateCount: candidates.length,
+              candidateBytes,
+              eligibleCount: eligibleFiles.length,
+              deletedKeys,
+              failedKeys,
+              exclusions,
+            };
+          }
           deletedKeys.push(file.relKey);
           delete nextFirstSeen[file.relKey];
         } catch (err) {

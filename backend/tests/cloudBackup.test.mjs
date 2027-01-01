@@ -14,6 +14,7 @@ import {
   renewBackupLock,
   restoreCloudBackupWithoutSource,
   runPersistentBackupCycle,
+  verifyBackupLockOwnership,
 } from '../dist/modules/content/cloudBackup.js';
 
 const TINY_PNG = Buffer.from(
@@ -781,6 +782,107 @@ test('R5-04: orphan reclamation preserves shared & retained files, respects grac
     assert.equal(restoreB.ok, true);
     assert.equal(restoreB.uniqueAssetsRestored, 2);
     assert.equal(restoreB.referencesRewritten, 2);
+  } finally {
+    await fs.rm(backupDir, { recursive: true, force: true });
+  }
+});
+
+test('R6-01: expired backup lease fails verify and renew at exact boundary and blocks publish/delete after takeover', async () => {
+  const backupDir = await fs.mkdtemp(path.join(os.tmpdir(), 'de-r6-01-expiry-'));
+  try {
+    const t0 = Date.parse('2027-01-01T10:00:00.000Z');
+    let nowMs = t0;
+    const clock = () => new Date(nowMs);
+
+    // 1. Acquire 1-second lease at T
+    const ownerA = await acquireBackupLock({
+      rootDir: backupDir,
+      cycleId: 'owner-A',
+      purpose: 'backup',
+      leaseMs: 1_000,
+      now: clock,
+    });
+    assert.equal(ownerA.acquired, true);
+
+    // At T + 999ms: still valid
+    nowMs = t0 + 999;
+    assert.equal(await verifyBackupLockOwnership(backupDir, ownerA.lock.ownerToken, clock), true);
+    assert.equal(
+      await renewBackupLock({ rootDir: backupDir, ownerToken: ownerA.lock.ownerToken, leaseMs: 1_000, now: clock }),
+      true
+    );
+
+    // Lease was renewed at T + 999ms -> new expiry is T + 1999ms.
+    const renewedExpiry = t0 + 1_999;
+    // At exact expiry boundary (renewedExpiry), with NO replacement owner: both MUST fail!
+    nowMs = renewedExpiry;
+    assert.equal(await verifyBackupLockOwnership(backupDir, ownerA.lock.ownerToken, clock), false);
+    assert.equal(
+      await renewBackupLock({ rootDir: backupDir, ownerToken: ownerA.lock.ownerToken, leaseMs: 1_000, now: clock }),
+      false
+    );
+
+    // Well past expiry (no replacement owner): still MUST fail!
+    nowMs = renewedExpiry + 5_000;
+    assert.equal(await verifyBackupLockOwnership(backupDir, ownerA.lock.ownerToken, clock), false);
+    assert.equal(
+      await renewBackupLock({ rootDir: backupDir, ownerToken: ownerA.lock.ownerToken, leaseMs: 1_000, now: clock }),
+      false
+    );
+
+    // 2. Race B and C for takeover -> EXACTLY ONE wins!
+    const [b, c] = await Promise.all([
+      acquireBackupLock({ rootDir: backupDir, cycleId: 'contender-B', purpose: 'backup', leaseMs: 60_000, now: clock }),
+      acquireBackupLock({ rootDir: backupDir, cycleId: 'contender-C', purpose: 'backup', leaseMs: 60_000, now: clock }),
+    ]);
+    const winners = [b, c].filter((r) => r.acquired);
+    assert.equal(winners.length, 1);
+
+    // Resumed A cannot renew or release winner's lock!
+    assert.equal(await renewBackupLock({ rootDir: backupDir, ownerToken: ownerA.lock.ownerToken, leaseMs: 60_000, now: clock }), false);
+    assert.equal(await releaseBackupLock({ rootDir: backupDir, ownerToken: ownerA.lock.ownerToken, now: clock }), false);
+    const lockJson = JSON.parse(await fs.readFile(path.join(backupDir, 'backup.lock'), 'utf8'));
+    assert.equal(lockJson.ownerToken, winners[0].lock.ownerToken);
+    assert.equal(await releaseBackupLock({ rootDir: backupDir, ownerToken: winners[0].lock.ownerToken, now: clock }), true);
+
+    // 3. Stalled backup writer past expiry (even with NO replacement owner!) MUST return lease_lost and NOT update latest-verified.json!
+    nowMs = t0;
+    const baseRev = { ...makeRevision(), id: 'rev-base', revisionNumber: 1, status: 'PUBLISHED' };
+    const media = makeMedia();
+    const okSource = {
+      async readObjectForInspection({ storageKey }) {
+        if (storageKey === 'public/team/cloud.png') return { bytes: TINY_PNG, sizeBytes: TINY_PNG.length };
+        if (storageKey === 'private/shared/asset.webp') return { bytes: SHARED_WEBP, sizeBytes: SHARED_WEBP.length };
+        return null;
+      },
+    };
+    const baseRun = await runPersistentBackupCycle({
+      storeRootDir: backupDir,
+      activeRevision: baseRev,
+      draftRevision: null,
+      allMedia: media,
+      sourceStorage: okSource,
+      now: clock,
+    });
+    assert.equal(baseRun.status, 'complete');
+    const latestBefore = JSON.parse(await fs.readFile(path.join(backupDir, 'latest-verified.json'), 'utf8'));
+
+    const stalledRun = await runPersistentBackupCycle({
+      storeRootDir: backupDir,
+      activeRevision: { ...baseRev, id: 'rev-stalled', revisionNumber: 2 },
+      draftRevision: null,
+      allMedia: media,
+      sourceStorage: okSource,
+      leaseMs: 1_000,
+      now: clock,
+      onBeforeFinalize: () => {
+        // Advance clock to EXACT expiry boundary with NO replacement owner!
+        nowMs += 1_000;
+      },
+    });
+    assert.equal(stalledRun.status, 'lease_lost');
+    const latestAfter = JSON.parse(await fs.readFile(path.join(backupDir, 'latest-verified.json'), 'utf8'));
+    assert.deepEqual(latestAfter.runIds, latestBefore.runIds);
   } finally {
     await fs.rm(backupDir, { recursive: true, force: true });
   }

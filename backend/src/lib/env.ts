@@ -38,6 +38,10 @@ const envSchema = z.object({
   RESEND_API_KEY: z.string().min(5).optional(),
   EMAIL_FROM: z.string().min(3).optional(),
   SALES_INBOX_EMAIL: z.string().email().optional(),
+  BACKUP_DIR: z.string().min(1).optional(),
+  BACKUP_ALERT_WEBHOOK_URL: z.string().url().optional(),
+  BACKUP_RETENTION_DAYS: z.coerce.number().int().min(1).max(365).default(30),
+  BACKUP_RETENTION_MIN_COMPLETE: z.coerce.number().int().min(1).max(100).default(3),
 });
 
 export type AppEnv = Omit<z.infer<typeof envSchema>, 'COOKIE_SECURE'> & {

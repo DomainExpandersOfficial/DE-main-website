@@ -7,7 +7,9 @@ import test from 'node:test';
 import {
   createCloudBackupSnapshot,
   createFilesystemBackupStore,
+  createSupabaseTargetStorageAdapter,
   restoreCloudBackupWithoutSource,
+  runPersistentBackupCycle,
 } from '../dist/modules/content/cloudBackup.js';
 
 const TINY_PNG = Buffer.from(
@@ -218,4 +220,121 @@ test('R3-05 (4C): missing source object marks backup run incomplete and preserve
   } finally {
     await fs.rm(backupDir, { recursive: true, force: true });
   }
+});
+
+test('R4-03 / T03A: persistent backup pins active & draft separately, locks overlaps, alerts on failure, and keeps prior verified copy', async () => {
+  const backupDir = await fs.mkdtemp(path.join(os.tmpdir(), 'de-r4-03-cycle-'));
+  try {
+    const activeRev = { ...makeRevision(), id: 'rev-pub-1', revisionNumber: 1, status: 'PUBLISHED' };
+    const draftRev = { ...makeRevision(), id: 'rev-draft-2', revisionNumber: 2, status: 'DRAFT' };
+    const media = makeMedia();
+    const okSource = {
+      async readObjectForInspection({ storageKey }) {
+        if (storageKey === 'public/team/cloud.png') return { bytes: TINY_PNG, sizeBytes: TINY_PNG.length };
+        if (storageKey === 'private/shared/asset.webp') return { bytes: SHARED_WEBP, sizeBytes: SHARED_WEBP.length };
+        return null;
+      },
+    };
+
+    // 1. Normal run pins BOTH active and draft separately and updates latest-verified.json
+    const run1 = await runPersistentBackupCycle({
+      storeRootDir: backupDir,
+      activeRevision: activeRev,
+      draftRevision: draftRev,
+      allMedia: media,
+      sourceStorage: okSource,
+      now: new Date('2027-01-01T02:00:00.000Z'),
+    });
+    assert.equal(run1.status, 'complete');
+    assert.equal(run1.records.length, 2);
+    assert.deepEqual(run1.records.map((r) => r.role).sort(), ['active', 'draft']);
+    assert.equal(run1.latestVerifiedRunIds.length, 2);
+
+    const latestAfterOk = JSON.parse(await fs.readFile(path.join(backupDir, 'latest-verified.json'), 'utf8'));
+    assert.deepEqual(latestAfterOk.runIds, run1.latestVerifiedRunIds);
+
+    // 2. Overlapping run rejected cleanly by exclusive backup.lock
+    const lockPath = path.join(backupDir, 'backup.lock');
+    await fs.writeFile(lockPath, '{"cycleId":"in-progress"}', 'utf8');
+    const locked = await runPersistentBackupCycle({
+      storeRootDir: backupDir,
+      activeRevision: activeRev,
+      draftRevision: null,
+      allMedia: media,
+      sourceStorage: okSource,
+    });
+    assert.equal(locked.status, 'skipped_locked');
+    await fs.unlink(lockPath);
+
+    // 3. Failed copy -> incomplete, fires alert webhook, NEVER overwrites latest-verified.json
+    const alerts = [];
+    const run2 = await runPersistentBackupCycle({
+      storeRootDir: backupDir,
+      activeRevision: activeRev,
+      draftRevision: draftRev,
+      allMedia: media,
+      sourceStorage: {
+        async readObjectForInspection({ storageKey }) {
+          return storageKey === 'public/team/cloud.png'
+            ? { bytes: TINY_PNG, sizeBytes: TINY_PNG.length }
+            : null; // simulate missing shared asset
+        },
+      },
+      alertWebhookUrl: 'https://alerts.test/backup-hook',
+      fetchImpl: async (url, init) => {
+        alerts.push({ url: String(url), body: JSON.parse(String(init.body)) });
+        return new Response('ok', { status: 200 });
+      },
+      now: new Date('2027-01-02T02:00:00.000Z'),
+    });
+    assert.equal(run2.status, 'incomplete');
+    assert.equal(run2.alertSent, true);
+    assert.equal(alerts.length, 1);
+    assert.equal(alerts[0].body.event, 'backup.incomplete');
+    assert.deepEqual(run2.latestVerifiedRunIds, run1.latestVerifiedRunIds);
+
+    const latestAfterFail = JSON.parse(await fs.readFile(path.join(backupDir, 'latest-verified.json'), 'utf8'));
+    assert.deepEqual(latestAfterFail.runIds, run1.latestVerifiedRunIds);
+    // Previous verified snapshots remain readable on disk!
+    for (const id of run1.latestVerifiedRunIds) {
+      const stat = await fs.stat(path.join(backupDir, 'snapshots', `${id}.json`));
+      assert.ok(stat.size > 0);
+    }
+  } finally {
+    await fs.rm(backupDir, { recursive: true, force: true });
+  }
+});
+
+test('R4-03 / T03B: createSupabaseTargetStorageAdapter writes with x-upsert=false and isolates public/private buckets', async () => {
+  const calls = [];
+  const adapter = createSupabaseTargetStorageAdapter({
+    supabaseUrl: 'https://recovery-ref.supabase.co',
+    serviceRoleKey: 'test-service-key',
+    publicBucket: 'rec-public',
+    privateBucket: 'rec-private',
+    fetchImpl: async (url, init) => {
+      calls.push({ url: String(url), headers: init.headers, method: init.method });
+      return new Response('{}', { status: 200 });
+    },
+  });
+
+  const pub = await adapter.writeObject({
+    storageKey: 'restored/r1/public/a.png',
+    visibility: 'PUBLIC',
+    mimeType: 'image/png',
+    bytes: TINY_PNG,
+  });
+  const priv = await adapter.writeObject({
+    storageKey: 'restored/r1/private/b.webp',
+    visibility: 'PRIVATE',
+    mimeType: 'image/webp',
+    bytes: SHARED_WEBP,
+  });
+
+  assert.match(calls[0].url, /\/storage\/v1\/object\/rec-public\/restored\/r1\/public\/a\.png$/);
+  assert.equal(calls[0].headers['x-upsert'], 'false');
+  assert.equal(pub.url, 'https://recovery-ref.supabase.co/storage/v1/object/public/rec-public/restored/r1/public/a.png');
+
+  assert.match(calls[1].url, /\/storage\/v1\/object\/rec-private\/restored\/r1\/private\/b\.webp$/);
+  assert.equal(priv.url, 'https://recovery-ref.supabase.co/storage/v1/object/authenticated/rec-private/restored/r1/private/b.webp');
 });

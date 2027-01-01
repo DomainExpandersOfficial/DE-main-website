@@ -20,6 +20,8 @@
     "prisma:migrate:deploy": "prisma migrate deploy",
     "prisma:seed": "node --env-file=.env --import tsx prisma/seed.ts",
     "prisma:seed:site": "node --env-file=.env --import tsx prisma/seed-site.ts",
+    "backup:run": "node --env-file=.env --import tsx src/scripts/backup.ts",
+    "backup:restore": "node --env-file=.env --import tsx src/scripts/restore-backup.ts",
     "verify": "npm run typecheck && npm run prisma:validate && npm run build && npm test"
   },
   "dependencies": {

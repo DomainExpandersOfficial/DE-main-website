@@ -453,3 +453,321 @@ export async function restoreCloudBackupWithoutSource(input: {
     content: cloned,
   };
 }
+
+export interface PersistentBackupRecord {
+  runId: string;
+  role: 'active' | 'draft';
+  revisionId: string;
+  revisionNumber: number;
+  status: 'complete' | 'incomplete';
+  startedAt: string;
+  finishedAt: string;
+  elapsedMs: number;
+  expectedUniqueAssets: number;
+  copiedUniqueAssets: number;
+  totalReferences: number;
+  failedKeys: string[];
+  snapshotKey: string;
+  location: string;
+}
+
+export interface PersistentBackupCycleResult {
+  status: 'complete' | 'incomplete' | 'skipped_locked';
+  cycleId: string;
+  startedAt: string;
+  finishedAt: string;
+  records: PersistentBackupRecord[];
+  alertSent: boolean;
+  alertError: string | null;
+  prunedRunIds: string[];
+  latestVerifiedRunIds: string[];
+}
+
+function encodeStoragePathForWrite(key: string): string {
+  return key
+    .split('/')
+    .map((segment) => encodeURIComponent(segment))
+    .join('/');
+}
+
+/**
+ * R4-03 (3.6): Real Supabase Storage target writer for source-denied recovery drills
+ * and empty-destination restores. Preserves public/private bucket isolation.
+ */
+export function createSupabaseTargetStorageAdapter(options: {
+  supabaseUrl: string;
+  serviceRoleKey: string;
+  publicBucket: string;
+  privateBucket: string;
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+}): {
+  writeObject(args: {
+    storageKey: string;
+    visibility: MediaVisibility;
+    mimeType: string;
+    bytes: Buffer;
+  }): Promise<{ url: string }>;
+} {
+  const baseUrl = options.supabaseUrl.replace(/\/+$/, '');
+  const fetchFn = options.fetchImpl ?? fetch;
+  const timeoutMs = options.timeoutMs ?? 20_000;
+
+  return {
+    async writeObject({ storageKey, visibility, mimeType, bytes }) {
+      const bucket = visibility === 'PUBLIC' ? options.publicBucket : options.privateBucket;
+      const bodyBytes = new Uint8Array(bytes.byteLength);
+      bodyBytes.set(bytes);
+      const res = await fetchFn(
+        `${baseUrl}/storage/v1/object/${encodeURIComponent(bucket)}/${encodeStoragePathForWrite(storageKey)}`,
+        {
+          method: 'POST',
+          headers: {
+            apikey: options.serviceRoleKey,
+            Authorization: `Bearer ${options.serviceRoleKey}`,
+            'Content-Type': mimeType,
+            'x-upsert': 'false',
+          },
+          body: bodyBytes,
+          signal: AbortSignal.timeout(timeoutMs),
+        }
+      );
+
+      if (!res.ok) {
+        throw new Error(`Target storage write failed (${res.status}) for ${storageKey}.`);
+      }
+
+      const url =
+        visibility === 'PUBLIC'
+          ? `${baseUrl}/storage/v1/object/public/${encodeURIComponent(options.publicBucket)}/${encodeStoragePathForWrite(storageKey)}`
+          : `${baseUrl}/storage/v1/object/authenticated/${encodeURIComponent(options.privateBucket)}/${encodeStoragePathForWrite(storageKey)}`;
+      return { url };
+    },
+  };
+}
+
+async function sendBackupFailureAlert(
+  webhookUrl: string | undefined,
+  payload: Record<string, unknown>,
+  fetchImpl: typeof fetch
+): Promise<{ sent: boolean; error: string | null }> {
+  if (!webhookUrl) return { sent: false, error: null };
+  try {
+    const res = await fetchImpl(webhookUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (!res.ok) {
+      return { sent: false, error: `Alert webhook returned HTTP ${res.status}` };
+    }
+    return { sent: true, error: null };
+  } catch (err) {
+    return { sent: false, error: err instanceof Error ? err.message : 'Alert webhook failed' };
+  }
+}
+
+async function readJsonFile<T>(filePath: string): Promise<T | null> {
+  try {
+    return JSON.parse(await fs.readFile(filePath, 'utf8')) as T;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw err;
+  }
+}
+
+/**
+ * R4-03 (3.1–3.4, T03A): Persistent backup cycle with:
+ * - Exclusive lock file preventing overlapping runs
+ * - Separate snapshots for active published revision and working draft when they differ
+ * - Persistent run ledger + latest-verified pointer updated ONLY on complete runs
+ * - Failure alert webhook on incomplete runs
+ * - Safe retention pruning that NEVER retires the last `minCompleteToKeep` verified backups
+ */
+export async function runPersistentBackupCycle(input: {
+  storeRootDir: string;
+  activeRevision: RevisionRecord | null;
+  draftRevision: RevisionRecord | null;
+  allMedia: MediaAssetRecord[];
+  sourceStorage: {
+    readObjectForInspection(args: {
+      storageKey: string;
+      visibility: MediaVisibility;
+    }): Promise<{ bytes: Buffer; sizeBytes: number } | null>;
+  };
+  retentionDays?: number;
+  minCompleteToKeep?: number;
+  alertWebhookUrl?: string;
+  fetchImpl?: typeof fetch;
+  now?: Date;
+}): Promise<PersistentBackupCycleResult> {
+  const now = input.now ?? new Date();
+  const startedAt = now.toISOString();
+  const stamp = startedAt.replace(/[:.]/g, '-');
+  const cycleId = `cycle-${stamp}-${crypto.randomUUID().slice(0, 6)}`;
+  const rootDir = path.resolve(input.storeRootDir);
+  const lockPath = path.join(rootDir, 'backup.lock');
+  const runsDir = path.join(rootDir, 'runs');
+  const latestPath = path.join(rootDir, 'latest-verified.json');
+  const fetchFn = input.fetchImpl ?? fetch;
+
+  await fs.mkdir(runsDir, { recursive: true });
+
+  // Exclusive lock creation ('wx') prevents overlapping runs (3.2).
+  let lockHandle: fs.FileHandle | null = null;
+  try {
+    lockHandle = await fs.open(lockPath, 'wx');
+    await lockHandle.writeFile(JSON.stringify({ cycleId, startedAt, pid: process.pid }), 'utf8');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
+      return {
+        status: 'skipped_locked',
+        cycleId,
+        startedAt,
+        finishedAt: new Date().toISOString(),
+        records: [],
+        alertSent: false,
+        alertError: null,
+        prunedRunIds: [],
+        latestVerifiedRunIds: [],
+      };
+    }
+    throw err;
+  }
+
+  try {
+    const targets: { role: 'active' | 'draft'; revision: RevisionRecord }[] = [];
+    if (input.activeRevision) {
+      targets.push({ role: 'active', revision: input.activeRevision });
+    }
+    if (
+      input.draftRevision &&
+      (!input.activeRevision || input.draftRevision.id !== input.activeRevision.id)
+    ) {
+      targets.push({ role: 'draft', revision: input.draftRevision });
+    }
+
+    const backupStore = createFilesystemBackupStore(rootDir);
+    const records: PersistentBackupRecord[] = [];
+    let allComplete = targets.length > 0;
+
+    for (const target of targets) {
+      const runId = `${stamp}-${target.role}-${crypto.randomUUID().slice(0, 6)}`;
+      const snapshot = await createCloudBackupSnapshot({
+        runId,
+        revision: target.revision,
+        allMedia: input.allMedia,
+        sourceStorage: input.sourceStorage,
+        backupStore,
+      });
+
+      const expectedUniqueAssets = new Set(snapshot.inventory.cloudAssets.map((a) => a.mediaId)).size;
+      const record: PersistentBackupRecord = {
+        runId,
+        role: target.role,
+        revisionId: target.revision.id,
+        revisionNumber: target.revision.revisionNumber,
+        status: snapshot.status,
+        startedAt: snapshot.startedAt,
+        finishedAt: snapshot.finishedAt,
+        elapsedMs: snapshot.elapsedMs,
+        expectedUniqueAssets,
+        copiedUniqueAssets: snapshot.counts.uniqueAssetsCopied,
+        totalReferences: snapshot.counts.totalReferences,
+        failedKeys: [
+          ...snapshot.failures.map((f) => f.storageKey),
+          ...snapshot.inventory.missingMediaIds.map((m) => `media:${m.mediaId}`),
+        ],
+        snapshotKey: `snapshots/${runId}.json`,
+        location: rootDir,
+      };
+      records.push(record);
+      await fs.writeFile(path.join(runsDir, `${runId}.json`), JSON.stringify(record, null, 2), 'utf8');
+      if (snapshot.status !== 'complete') {
+        allComplete = false;
+      }
+    }
+
+    const existingLatest =
+      (await readJsonFile<{ updatedAt: string; runIds: string[]; cycleId: string }>(latestPath)) ?? {
+        updatedAt: '',
+        runIds: [],
+        cycleId: '',
+      };
+
+    let alertSent = false;
+    let alertError: string | null = null;
+    const prunedRunIds: string[] = [];
+    let latestVerifiedRunIds = existingLatest.runIds;
+
+    if (!allComplete) {
+      // 3.4: Keep previous verified backup intact and emit operator alert!
+      const alert = await sendBackupFailureAlert(
+        input.alertWebhookUrl,
+        {
+          event: 'backup.incomplete',
+          cycleId,
+          startedAt,
+          location: rootDir,
+          failedRuns: records.filter((r) => r.status !== 'complete'),
+          previousVerifiedRunIds: existingLatest.runIds,
+        },
+        fetchFn
+      );
+      alertSent = alert.sent;
+      alertError = alert.error;
+    } else {
+      latestVerifiedRunIds = records.map((r) => r.runId);
+      await fs.writeFile(
+        latestPath,
+        JSON.stringify({ updatedAt: new Date().toISOString(), cycleId, runIds: latestVerifiedRunIds }, null, 2),
+        'utf8'
+      );
+
+      // Safe retention pruning ONLY after a complete verified cycle (3.4).
+      const retentionDays = input.retentionDays ?? 30;
+      const minCompleteToKeep = Math.max(1, input.minCompleteToKeep ?? 3);
+      const cutoffMs = now.getTime() - retentionDays * 24 * 60 * 60 * 1000;
+      const protectedSet = new Set(latestVerifiedRunIds);
+
+      const entryNames = (await fs.readdir(runsDir)).filter((n) => n.endsWith('.json'));
+      const allRecords: PersistentBackupRecord[] = [];
+      for (const name of entryNames) {
+        const rec = await readJsonFile<PersistentBackupRecord>(path.join(runsDir, name));
+        if (rec) allRecords.push(rec);
+      }
+
+      const completeDesc = allRecords
+        .filter((r) => r.status === 'complete')
+        .sort((a, b) => Date.parse(b.finishedAt) - Date.parse(a.finishedAt));
+      for (const keep of completeDesc.slice(0, minCompleteToKeep)) {
+        protectedSet.add(keep.runId);
+      }
+
+      for (const rec of completeDesc) {
+        if (protectedSet.has(rec.runId)) continue;
+        if (Date.parse(rec.finishedAt) < cutoffMs) {
+          await fs.rm(path.join(rootDir, rec.snapshotKey), { force: true });
+          await fs.rm(path.join(runsDir, `${rec.runId}.json`), { force: true });
+          prunedRunIds.push(rec.runId);
+        }
+      }
+    }
+
+    return {
+      status: allComplete ? 'complete' : 'incomplete',
+      cycleId,
+      startedAt,
+      finishedAt: new Date().toISOString(),
+      records,
+      alertSent,
+      alertError,
+      prunedRunIds,
+      latestVerifiedRunIds,
+    };
+  } finally {
+    await lockHandle?.close().catch(() => undefined);
+    await fs.rm(lockPath, { force: true }).catch(() => undefined);
+  }
+}

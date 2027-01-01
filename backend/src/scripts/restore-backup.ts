@@ -118,6 +118,7 @@ async function main() {
       targetStorage,
       createMediaRecord: async (asset) => {
         const storageKey = `restored/${runId}/${asset.visibility.toLowerCase()}/${crypto.randomUUID()}-${path.basename(asset.storageKey)}`;
+        // R5-03: Create PENDING ONLY — never mark READY before upload + read-back verification!
         const created = await contentStore.createPendingMedia({
           visibility: asset.visibility,
           storageKey,
@@ -125,18 +126,26 @@ async function main() {
           expectedSizeBytes: asset.sizeBytes,
           uploadedById: authorId,
         });
-        await contentStore.updateMediaStatus({
-          id: created.id,
-          status: 'READY',
-          actualSizeBytes: asset.sizeBytes,
-          sha256: asset.sha256,
-          mimeType: asset.mimeType,
-        });
         return {
           mediaId: created.id,
           storageKey: created.storageKey,
           visibility: created.visibility,
         };
+      },
+      markMediaReady: async ({ mediaId, sizeBytes, sha256, mimeType }) => {
+        await contentStore.updateMediaStatus({
+          id: mediaId,
+          status: 'READY',
+          actualSizeBytes: sizeBytes,
+          sha256,
+          mimeType,
+        });
+      },
+      markMediaFailed: async ({ mediaId }) => {
+        await contentStore.updateMediaStatus({
+          id: mediaId,
+          status: 'QUARANTINED',
+        });
       },
     });
 

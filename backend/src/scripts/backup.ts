@@ -44,6 +44,7 @@ async function main() {
       retentionDays: env.BACKUP_RETENTION_DAYS,
       minCompleteToKeep: env.BACKUP_RETENTION_MIN_COMPLETE,
       alertWebhookUrl: env.BACKUP_ALERT_WEBHOOK_URL,
+      heartbeatIntervalMs: 30_000,
     });
 
     console.log(JSON.stringify(result, null, 2));

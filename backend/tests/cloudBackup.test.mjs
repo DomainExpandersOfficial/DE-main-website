@@ -510,3 +510,121 @@ test('R5-02: abandoned backup lock recovery, ambiguous legacy alert, competing c
     await fs.rm(backupDir, { recursive: true, force: true });
   }
 });
+
+test('R5-03: restore creates PENDING, verifies read-back size+SHA-256 before READY, and cleans up on every failure mode', async () => {
+  const backupDir = await fs.mkdtemp(path.join(os.tmpdir(), 'de-r5-03-media-'));
+  try {
+    const backupStore = createFilesystemBackupStore(backupDir);
+    const snapshot = await createCloudBackupSnapshot({
+      runId: 'run-r5-03',
+      revision: makeRevision(),
+      allMedia: makeMedia(),
+      sourceStorage: {
+        async readObjectForInspection({ storageKey }) {
+          if (storageKey === 'public/team/cloud.png') return { bytes: TINY_PNG, sizeBytes: TINY_PNG.length };
+          if (storageKey === 'private/shared/asset.webp') return { bytes: SHARED_WEBP, sizeBytes: SHARED_WEBP.length };
+          return null;
+        },
+      },
+      backupStore,
+    });
+    assert.equal(snapshot.status, 'complete');
+
+    const runScenario = async (mode) => {
+      const dbRecords = new Map();
+      const targetFiles = new Map();
+      const deletedKeys = [];
+      let seq = 0;
+
+      const report = await restoreCloudBackupWithoutSource({
+        snapshot,
+        backupStore,
+        targetStorage: {
+          async writeObject({ storageKey, visibility, bytes }) {
+            if (mode === 'upload_fail') throw new Error('network write error');
+            targetFiles.set(`${visibility}:${storageKey}`, Buffer.from(bytes));
+            return { url: `https://recovery.cdn/${visibility.toLowerCase()}/${storageKey}` };
+          },
+          async readObject({ storageKey, visibility }) {
+            const buf = targetFiles.get(`${visibility}:${storageKey}`);
+            if (!buf) return null;
+            if (mode === 'truncated_read') {
+              const short = buf.subarray(0, buf.length - 4);
+              return { bytes: short, sizeBytes: short.length };
+            }
+            if (mode === 'checksum_mismatch') {
+              const corrupt = Buffer.from(buf);
+              corrupt[0] ^= 0xff;
+              return { bytes: corrupt, sizeBytes: corrupt.length };
+            }
+            return { bytes: buf, sizeBytes: buf.length };
+          },
+          async deleteObject({ storageKey, visibility }) {
+            deletedKeys.push(`${visibility}:${storageKey}`);
+            targetFiles.delete(`${visibility}:${storageKey}`);
+          },
+        },
+        createMediaRecord: async (asset) => {
+          seq += 1;
+          const id = `pending-${mode}-${seq}`;
+          const storageKey = `restored/${mode}/${seq}-${path.basename(asset.storageKey)}`;
+          dbRecords.set(id, { status: 'PENDING', storageKey, visibility: asset.visibility });
+          return { mediaId: id, storageKey, visibility: asset.visibility };
+        },
+        markMediaReady: async ({ mediaId }) => {
+          if (mode === 'db_fail_after_upload') throw new Error('db connection lost');
+          const rec = dbRecords.get(mediaId);
+          // Verify object ALREADY exists on disk when READY is set!
+          assert.ok(targetFiles.has(`${rec.visibility}:${rec.storageKey}`), 'bytes must exist before READY');
+          rec.status = 'READY';
+        },
+        markMediaFailed: async ({ mediaId }) => {
+          const rec = dbRecords.get(mediaId);
+          if (rec) rec.status = 'QUARANTINED';
+        },
+      });
+
+      const readyCount = [...dbRecords.values()].filter((r) => r.status === 'READY').length;
+      return { report, readyCount, targetFiles, deletedKeys, dbRecords };
+    };
+
+    // 1. Failed upload -> 0 READY, content null, QUARANTINED
+    const upFail = await runScenario('upload_fail');
+    assert.equal(upFail.report.ok, false);
+    assert.equal(upFail.report.content, null);
+    assert.equal(upFail.readyCount, 0);
+    assert.ok(upFail.report.failures.every((f) => f.reason === 'target_upload_failed'));
+
+    // 2. Truncated read -> 0 READY, staged files deleted, content null
+    const trunc = await runScenario('truncated_read');
+    assert.equal(trunc.report.ok, false);
+    assert.equal(trunc.report.content, null);
+    assert.equal(trunc.readyCount, 0);
+    assert.equal(trunc.targetFiles.size, 0);
+    assert.equal(trunc.deletedKeys.length, 2);
+
+    // 3. Checksum mismatch -> 0 READY, staged files deleted, content null
+    const badSha = await runScenario('checksum_mismatch');
+    assert.equal(badSha.report.ok, false);
+    assert.equal(badSha.report.content, null);
+    assert.equal(badSha.readyCount, 0);
+    assert.equal(badSha.targetFiles.size, 0);
+
+    // 4. DB failure after upload -> 0 READY, staged files deleted, content null
+    const dbFail = await runScenario('db_fail_after_upload');
+    assert.equal(dbFail.report.ok, false);
+    assert.equal(dbFail.report.content, null);
+    assert.equal(dbFail.readyCount, 0);
+    assert.equal(dbFail.targetFiles.size, 0);
+
+    // 5. Clean retry succeeds with exact 1 READY row per unique object
+    const clean = await runScenario('ok');
+    assert.equal(clean.report.ok, true);
+    assert.equal(clean.report.uniqueAssetsRestored, 2);
+    assert.equal(clean.readyCount, 2);
+    assert.equal(clean.targetFiles.size, 2);
+    assert.equal(clean.report.referencesRewritten, 3);
+  } finally {
+    await fs.rm(backupDir, { recursive: true, force: true });
+  }
+});

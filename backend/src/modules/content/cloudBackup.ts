@@ -333,12 +333,27 @@ export async function restoreCloudBackupWithoutSource(input: {
       mimeType: string;
       bytes: Buffer;
     }): Promise<{ url: string }>;
+    readObject?: (args: {
+      storageKey: string;
+      visibility: MediaVisibility;
+    }) => Promise<{ bytes: Buffer; sizeBytes: number } | null>;
+    deleteObject?: (args: {
+      storageKey: string;
+      visibility: MediaVisibility;
+    }) => Promise<void>;
   };
   createMediaRecord: (asset: CopiedBackupObject) => Promise<{
     mediaId: string;
     storageKey: string;
     visibility: MediaVisibility;
   }>;
+  markMediaReady?: (args: {
+    mediaId: string;
+    sizeBytes: number;
+    sha256: string;
+    mimeType: string;
+  }) => Promise<void>;
+  markMediaFailed?: (args: { mediaId: string; reason: string }) => Promise<void>;
 }): Promise<CloudRestoreReport> {
   const startMs = Date.now();
   const failures: CloudBackupFailure[] = [];
@@ -372,6 +387,10 @@ export async function restoreCloudBackupWithoutSource(input: {
       failures.push({ mediaId: ref.mediaId, storageKey: ref.storageKey, reason: 'missing_from_copied_objects' });
       continue;
     }
+    if (!copied.sizeBytes || copied.sizeBytes <= 0 || !/^[a-f0-9]{64}$/i.test(copied.sha256)) {
+      failures.push({ mediaId: ref.mediaId, storageKey: copied.storageKey, reason: 'incomplete_integrity_metadata' });
+      continue;
+    }
     const bytes = await input.backupStore.getObject(copied.backupKey);
     if (!bytes) {
       failures.push({ mediaId: ref.mediaId, storageKey: copied.storageKey, reason: 'backup_object_missing' });
@@ -403,20 +422,93 @@ export async function restoreCloudBackupWithoutSource(input: {
     };
   }
 
-  // Phase 2: Write each unique asset once into empty target storage & rebuild media IDs.
+  // Phase 2 (R5-03): Create PENDING record -> upload -> verify read-back size+SHA-256 -> mark READY.
+  // Never mark a media record READY before its destination bytes are written and verified!
   const mediaIdMap: Record<string, { mediaId: string; url: string; visibility: MediaVisibility }> = {};
   for (const [oldId, { asset, bytes }] of verifiedBytes.entries()) {
     const newRec = await input.createMediaRecord(asset);
-    const written = await input.targetStorage.writeObject({
-      storageKey: newRec.storageKey,
-      visibility: newRec.visibility,
-      mimeType: asset.mimeType,
-      bytes,
-    });
+    let written: { url: string };
+    try {
+      written = await input.targetStorage.writeObject({
+        storageKey: newRec.storageKey,
+        visibility: newRec.visibility,
+        mimeType: asset.mimeType,
+        bytes,
+      });
+    } catch {
+      await input.markMediaFailed?.({ mediaId: newRec.mediaId, reason: 'target_upload_failed' }).catch(() => undefined);
+      await input.targetStorage.deleteObject?.({ storageKey: newRec.storageKey, visibility: newRec.visibility }).catch(() => undefined);
+      failures.push({ mediaId: oldId, storageKey: newRec.storageKey, reason: 'target_upload_failed' });
+      continue;
+    }
+
+    if (input.targetStorage.readObject) {
+      let readBack: { bytes: Buffer; sizeBytes: number } | null = null;
+      try {
+        readBack = await input.targetStorage.readObject({
+          storageKey: newRec.storageKey,
+          visibility: newRec.visibility,
+        });
+      } catch {
+        readBack = null;
+      }
+
+      const expectedSha = asset.sha256.toLowerCase();
+      if (!readBack) {
+        await input.markMediaFailed?.({ mediaId: newRec.mediaId, reason: 'target_readback_missing' }).catch(() => undefined);
+        await input.targetStorage.deleteObject?.({ storageKey: newRec.storageKey, visibility: newRec.visibility }).catch(() => undefined);
+        failures.push({ mediaId: oldId, storageKey: newRec.storageKey, reason: 'target_readback_missing' });
+        continue;
+      }
+      if (readBack.bytes.length !== bytes.length) {
+        await input.markMediaFailed?.({ mediaId: newRec.mediaId, reason: 'target_size_mismatch' }).catch(() => undefined);
+        await input.targetStorage.deleteObject?.({ storageKey: newRec.storageKey, visibility: newRec.visibility }).catch(() => undefined);
+        failures.push({ mediaId: oldId, storageKey: newRec.storageKey, reason: 'target_size_mismatch' });
+        continue;
+      }
+      if (sha256Hex(readBack.bytes) !== expectedSha) {
+        await input.markMediaFailed?.({ mediaId: newRec.mediaId, reason: 'target_checksum_mismatch' }).catch(() => undefined);
+        await input.targetStorage.deleteObject?.({ storageKey: newRec.storageKey, visibility: newRec.visibility }).catch(() => undefined);
+        failures.push({ mediaId: oldId, storageKey: newRec.storageKey, reason: 'target_checksum_mismatch' });
+        continue;
+      }
+    }
+
+    if (input.markMediaReady) {
+      try {
+        await input.markMediaReady({
+          mediaId: newRec.mediaId,
+          sizeBytes: bytes.length,
+          sha256: asset.sha256.toLowerCase(),
+          mimeType: asset.mimeType,
+        });
+      } catch {
+        await input.markMediaFailed?.({ mediaId: newRec.mediaId, reason: 'mark_ready_failed' }).catch(() => undefined);
+        await input.targetStorage.deleteObject?.({ storageKey: newRec.storageKey, visibility: newRec.visibility }).catch(() => undefined);
+        failures.push({ mediaId: oldId, storageKey: newRec.storageKey, reason: 'mark_ready_failed' });
+        continue;
+      }
+    }
+
     mediaIdMap[oldId] = {
       mediaId: newRec.mediaId,
       url: written.url,
       visibility: newRec.visibility,
+    };
+  }
+
+  if (failures.length > 0) {
+    return {
+      ok: false,
+      status: 'incomplete',
+      runId: input.snapshot.runId,
+      restoredRevisionNumber: input.snapshot.revision.revisionNumber,
+      uniqueAssetsRestored: Object.keys(mediaIdMap).length,
+      referencesRewritten: 0,
+      elapsedMs: Date.now() - startMs,
+      mediaIdMap,
+      failures,
+      content: null,
     };
   }
 
@@ -800,6 +892,14 @@ export function createSupabaseTargetStorageAdapter(options: {
     mimeType: string;
     bytes: Buffer;
   }): Promise<{ url: string }>;
+  readObject(args: {
+    storageKey: string;
+    visibility: MediaVisibility;
+  }): Promise<{ bytes: Buffer; sizeBytes: number } | null>;
+  deleteObject(args: {
+    storageKey: string;
+    visibility: MediaVisibility;
+  }): Promise<void>;
 } {
   const baseUrl = options.supabaseUrl.replace(/\/+$/, '');
   const fetchFn = options.fetchImpl ?? fetch;
@@ -834,6 +934,42 @@ export function createSupabaseTargetStorageAdapter(options: {
           ? `${baseUrl}/storage/v1/object/public/${encodeURIComponent(options.publicBucket)}/${encodeStoragePathForWrite(storageKey)}`
           : `${baseUrl}/storage/v1/object/authenticated/${encodeURIComponent(options.privateBucket)}/${encodeStoragePathForWrite(storageKey)}`;
       return { url };
+    },
+
+    async readObject({ storageKey, visibility }) {
+      const bucket = visibility === 'PUBLIC' ? options.publicBucket : options.privateBucket;
+      const res = await fetchFn(
+        `${baseUrl}/storage/v1/object/authenticated/${encodeURIComponent(bucket)}/${encodeStoragePathForWrite(storageKey)}`,
+        {
+          method: 'GET',
+          headers: {
+            apikey: options.serviceRoleKey,
+            Authorization: `Bearer ${options.serviceRoleKey}`,
+          },
+          signal: AbortSignal.timeout(timeoutMs),
+        }
+      );
+      if (res.status === 404 || res.status === 400) return null;
+      if (!res.ok) {
+        throw new Error(`Target storage read failed (${res.status}) for ${storageKey}.`);
+      }
+      const bytes = Buffer.from(await res.arrayBuffer());
+      return { bytes, sizeBytes: bytes.length };
+    },
+
+    async deleteObject({ storageKey, visibility }) {
+      const bucket = visibility === 'PUBLIC' ? options.publicBucket : options.privateBucket;
+      await fetchFn(
+        `${baseUrl}/storage/v1/object/${encodeURIComponent(bucket)}/${encodeStoragePathForWrite(storageKey)}`,
+        {
+          method: 'DELETE',
+          headers: {
+            apikey: options.serviceRoleKey,
+            Authorization: `Bearer ${options.serviceRoleKey}`,
+          },
+          signal: AbortSignal.timeout(timeoutMs),
+        }
+      );
     },
   };
 }

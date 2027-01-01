@@ -9,6 +9,7 @@ import {
   createCloudBackupSnapshot,
   createFilesystemBackupStore,
   createSupabaseTargetStorageAdapter,
+  reclaimUnusedBackupObjects,
   releaseBackupLock,
   renewBackupLock,
   restoreCloudBackupWithoutSource,
@@ -624,6 +625,162 @@ test('R5-03: restore creates PENDING, verifies read-back size+SHA-256 before REA
     assert.equal(clean.readyCount, 2);
     assert.equal(clean.targetFiles.size, 2);
     assert.equal(clean.report.referencesRewritten, 3);
+  } finally {
+    await fs.rm(backupDir, { recursive: true, force: true });
+  }
+});
+
+test('R5-04: orphan reclamation preserves shared & retained files, respects grace period, aborts on corrupt manifest, and skips while locked', async () => {
+  const backupDir = await fs.mkdtemp(path.join(os.tmpdir(), 'de-r5-04-gc-'));
+  try {
+    const backupStore = createFilesystemBackupStore(backupDir);
+    const UNIQ_A = Buffer.from('unique-image-A-bytes-1234567890');
+    const UNIQ_B = Buffer.from('unique-image-B-bytes-0987654321');
+    const mediaAll = [
+      {
+        id: 'med-shared',
+        visibility: 'PRIVATE',
+        status: 'READY',
+        storageKey: 'private/shared.webp',
+        mimeType: 'image/webp',
+        expectedSizeBytes: SHARED_WEBP.length,
+        actualSizeBytes: SHARED_WEBP.length,
+        sha256: SHARED_WEBP_SHA,
+      },
+      {
+        id: 'med-a',
+        visibility: 'PUBLIC',
+        status: 'READY',
+        storageKey: 'public/uniq-a.png',
+        mimeType: 'image/png',
+        expectedSizeBytes: UNIQ_A.length,
+        actualSizeBytes: UNIQ_A.length,
+        sha256: crypto.createHash('sha256').update(UNIQ_A).digest('hex'),
+      },
+      {
+        id: 'med-b',
+        visibility: 'PUBLIC',
+        status: 'READY',
+        storageKey: 'public/uniq-b.png',
+        mimeType: 'image/png',
+        expectedSizeBytes: UNIQ_B.length,
+        actualSizeBytes: UNIQ_B.length,
+        sha256: crypto.createHash('sha256').update(UNIQ_B).digest('hex'),
+      },
+    ];
+    const sourceStorage = {
+      async readObjectForInspection({ storageKey }) {
+        if (storageKey === 'private/shared.webp') return { bytes: SHARED_WEBP, sizeBytes: SHARED_WEBP.length };
+        if (storageKey === 'public/uniq-a.png') return { bytes: UNIQ_A, sizeBytes: UNIQ_A.length };
+        if (storageKey === 'public/uniq-b.png') return { bytes: UNIQ_B, sizeBytes: UNIQ_B.length };
+        return null;
+      },
+    };
+
+    const revA = {
+      ...makeRevision(),
+      id: 'rev-A',
+      revisionNumber: 1,
+      content: {
+        ...makeRevision().content,
+        team: [{ id: 't1', name: 'A', mediaId: 'med-a', photoUrl: '' }],
+        projects: [{ id: 'p1', title: 'S', mediaId: 'med-shared', imageUrl: '' }],
+      },
+    };
+    const revB = {
+      ...makeRevision(),
+      id: 'rev-B',
+      revisionNumber: 2,
+      content: {
+        ...makeRevision().content,
+        team: [{ id: 't1', name: 'B', mediaId: 'med-b', photoUrl: '' }],
+        projects: [{ id: 'p1', title: 'S', mediaId: 'med-shared', imageUrl: '' }],
+      },
+    };
+
+    const snapA = await createCloudBackupSnapshot({ runId: 'snap-A', revision: revA, allMedia: mediaAll, sourceStorage, backupStore });
+    const snapB = await createCloudBackupSnapshot({ runId: 'snap-B', revision: revB, allMedia: mediaAll, sourceStorage, backupStore });
+    assert.equal(snapA.status, 'complete');
+    assert.equal(snapB.status, 'complete');
+
+    // Expire snapshot A (remove its manifest JSON).
+    await fs.unlink(path.join(backupDir, 'snapshots', 'snap-A.json'));
+
+    const day0 = new Date('2027-01-01T00:00:00.000Z');
+    const graceMs = 7 * 24 * 60 * 60 * 1000;
+
+    const uniqAKey = snapA.copiedObjects.find((o) => o.mediaId === 'med-a').backupKey;
+    const sharedKey = snapA.copiedObjects.find((o) => o.mediaId === 'med-shared').backupKey;
+    assert.ok(uniqAKey);
+    assert.ok(sharedKey);
+
+    // 1. Default dryRun observes ONLY snap-A's unique object; still in grace period -> 0 deleted!
+    const dry0 = await reclaimUnusedBackupObjects({ storeRootDir: backupDir, gracePeriodMs: graceMs, now: day0 });
+    assert.equal(dry0.status, 'complete');
+    assert.equal(dry0.dryRun, true);
+    assert.equal(dry0.candidateCount, 1);
+    assert.equal(dry0.eligibleCount, 0);
+    assert.equal(dry0.deletedKeys.length, 0);
+    assert.equal(dry0.candidates[0].backupKey, uniqAKey);
+
+    // 2. Concurrent backup lock -> skipped_locked with 0 deletions
+    const activeLock = await acquireBackupLock({ rootDir: backupDir, cycleId: 'concurrent', purpose: 'backup', leaseMs: 60_000, now: () => day0 });
+    assert.equal(activeLock.acquired, true);
+    const lockedGc = await reclaimUnusedBackupObjects({ storeRootDir: backupDir, dryRun: false, gracePeriodMs: 0, now: day0 });
+    assert.equal(lockedGc.status, 'skipped_locked');
+    assert.equal(lockedGc.deletedKeys.length, 0);
+    await releaseBackupLock({ rootDir: backupDir, ownerToken: activeLock.lock.ownerToken, now: () => day0 });
+
+    // 3. Corrupt manifest -> aborts with 0 deletions!
+    const corruptPath = path.join(backupDir, 'snapshots', 'corrupt.json');
+    await fs.writeFile(corruptPath, '{bad json', 'utf8');
+    const aborted = await reclaimUnusedBackupObjects({
+      storeRootDir: backupDir,
+      dryRun: false,
+      gracePeriodMs: graceMs,
+      now: new Date(day0.getTime() + graceMs + 1000),
+    });
+    assert.equal(aborted.status, 'aborted');
+    assert.equal(aborted.deletedKeys.length, 0);
+    await fs.unlink(corruptPath);
+
+    // 4. After grace period, apply deletes ONLY med-a's unique object; shared & med-b survive!
+    const day8 = new Date(day0.getTime() + graceMs + 24 * 60 * 60 * 1000);
+    const applied = await reclaimUnusedBackupObjects({ storeRootDir: backupDir, dryRun: false, gracePeriodMs: graceMs, now: day8 });
+    assert.equal(applied.status, 'complete');
+    assert.equal(applied.deletedKeys.length, 1);
+    assert.equal(applied.deletedKeys[0], uniqAKey);
+
+    // 5. Second cleanup finds ZERO remaining eligible objects!
+    const second = await reclaimUnusedBackupObjects({ storeRootDir: backupDir, dryRun: false, gracePeriodMs: graceMs, now: day8 });
+    assert.equal(second.status, 'complete');
+    assert.equal(second.candidateCount, 0);
+    assert.equal(second.deletedKeys.length, 0);
+
+    // 6. Restore snapshot B after cleanup — EVERY checksum passes!
+    const targetFiles = new Map();
+    const restoreB = await restoreCloudBackupWithoutSource({
+      snapshot: snapB,
+      backupStore,
+      targetStorage: {
+        async writeObject({ storageKey, visibility, bytes }) {
+          targetFiles.set(`${visibility}:${storageKey}`, Buffer.from(bytes));
+          return { url: `https://recovery.cdn/${storageKey}` };
+        },
+        async readObject({ storageKey, visibility }) {
+          const b = targetFiles.get(`${visibility}:${storageKey}`);
+          return b ? { bytes: b, sizeBytes: b.length } : null;
+        },
+      },
+      createMediaRecord: async (asset) => ({
+        mediaId: `restored-${asset.mediaId}`,
+        storageKey: `restored/${asset.mediaId}`,
+        visibility: asset.visibility,
+      }),
+    });
+    assert.equal(restoreB.ok, true);
+    assert.equal(restoreB.uniqueAssetsRestored, 2);
+    assert.equal(restoreB.referencesRewritten, 2);
   } finally {
     await fs.rm(backupDir, { recursive: true, force: true });
   }

@@ -1288,3 +1288,328 @@ export async function runPersistentBackupCycle(input: {
     await releaseBackupLock({ rootDir, ownerToken, now: nowFn }).catch(() => undefined);
   }
 }
+
+export interface OrphanReclaimResult {
+  status: 'complete' | 'aborted' | 'skipped_locked';
+  dryRun: boolean;
+  reason?: string;
+  retainedSnapshotCount: number;
+  retainedReferenceCount: number;
+  candidates: { backupKey: string; sizeBytes: number; firstSeenUnusedAt: string; eligible: boolean }[];
+  candidateCount: number;
+  candidateBytes: number;
+  eligibleCount: number;
+  deletedKeys: string[];
+  failedKeys: { backupKey: string; error: string }[];
+  exclusions: { backupKey: string; reason: 'in_grace' | 'symlink' | 'outside_store' | 'pinned' | 'newly_referenced' | 'batch_limit' }[];
+}
+
+async function listFilesRecursiveNoSymlinks(
+  baseDir: string,
+  currentDir: string,
+  exclusions: OrphanReclaimResult['exclusions'],
+  rootDir: string
+): Promise<{ absPath: string; relKey: string; sizeBytes: number }[]> {
+  let entries;
+  try {
+    entries = await fs.readdir(currentDir, { withFileTypes: true });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw err;
+  }
+
+  const out: { absPath: string; relKey: string; sizeBytes: number }[] = [];
+  for (const entry of entries) {
+    const absPath = path.join(currentDir, entry.name);
+    const relKey = path.relative(rootDir, absPath).replace(/\\/g, '/');
+    const resolved = path.resolve(absPath);
+    if (!resolved.startsWith(baseDir + path.sep)) {
+      exclusions.push({ backupKey: relKey, reason: 'outside_store' });
+      continue;
+    }
+    const stat = await fs.lstat(absPath);
+    if (stat.isSymbolicLink()) {
+      exclusions.push({ backupKey: relKey, reason: 'symlink' });
+      continue;
+    }
+    if (stat.isDirectory()) {
+      const nested = await listFilesRecursiveNoSymlinks(baseDir, absPath, exclusions, rootDir);
+      out.push(...nested);
+    } else if (stat.isFile()) {
+      out.push({ absPath: resolved, relKey, sizeBytes: stat.size });
+    }
+  }
+  return out;
+}
+
+async function buildRetainedObjectSet(
+  rootDir: string,
+  pinnedBackupKeys: string[]
+): Promise<{ ok: true; retainedSnapshotCount: number; referencedKeys: Set<string> } | { ok: false; reason: string }> {
+  const snapshotsDir = path.join(rootDir, 'snapshots');
+  const latestPath = path.join(rootDir, 'latest-verified.json');
+  const referencedKeys = new Set<string>(pinnedBackupKeys.map((k) => k.replace(/\\/g, '/')));
+
+  let snapshotFiles: string[] = [];
+  try {
+    snapshotFiles = (await fs.readdir(snapshotsDir)).filter((f) => f.endsWith('.json'));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+      return { ok: false, reason: `Cannot read snapshots directory: ${(err as Error).message}` };
+    }
+  }
+
+  const availableRunIds = new Set<string>();
+  for (const fileName of snapshotFiles) {
+    const snapPath = path.join(snapshotsDir, fileName);
+    let parsed: CloudBackupSnapshot;
+    try {
+      const raw = await fs.readFile(snapPath, 'utf8');
+      parsed = JSON.parse(raw) as CloudBackupSnapshot;
+    } catch {
+      return { ok: false, reason: `Unreadable or corrupt snapshot manifest: ${fileName}` };
+    }
+
+    if (!parsed || typeof parsed !== 'object' || typeof parsed.runId !== 'string' || !Array.isArray(parsed.copiedObjects)) {
+      return { ok: false, reason: `Inconsistent snapshot manifest structure: ${fileName}` };
+    }
+    availableRunIds.add(parsed.runId);
+
+    for (const obj of parsed.copiedObjects) {
+      if (obj && typeof obj.backupKey === 'string' && obj.backupKey.length > 0) {
+        referencedKeys.add(obj.backupKey.replace(/\\/g, '/'));
+      } else {
+        return { ok: false, reason: `Snapshot ${fileName} contains an object entry without backupKey.` };
+      }
+    }
+  }
+
+  // Ensure every pinned latest-verified runId actually exists as a readable manifest!
+  const latest = await readJsonFile<{ runIds?: string[] }>(latestPath).catch(() => null);
+  if (latest && Array.isArray(latest.runIds)) {
+    for (const runId of latest.runIds) {
+      if (!availableRunIds.has(runId)) {
+        return { ok: false, reason: `Latest verified snapshot missing from snapshots/: ${runId}` };
+      }
+    }
+  }
+
+  return { ok: true, retainedSnapshotCount: snapshotFiles.length, referencedKeys };
+}
+
+/**
+ * R5-04: Safe reclamation of unused backup media files under `<storeRootDir>/objects/`.
+ * - Coordinates with Phase 2's exclusive lease lock (`purpose: 'retention'`).
+ * - Defaults to `dryRun: true`.
+ * - Aborts cleanly if ANY retained snapshot manifest is missing, unreadable, or corrupt.
+ * - Tracks `firstSeenUnusedAt` in `orphan-gc-state.json` and enforces `gracePeriodMs`.
+ * - Rejects symlinks and paths outside `<storeRootDir>/objects/`.
+ * - Refreshes the retained reference set immediately before deleting in bounded batches.
+ */
+export async function reclaimUnusedBackupObjects(input: {
+  storeRootDir: string;
+  dryRun?: boolean;
+  gracePeriodMs?: number;
+  maxDeletePerRun?: number;
+  pinnedBackupKeys?: string[];
+  leaseMs?: number;
+  now?: Date | (() => Date);
+}): Promise<OrphanReclaimResult> {
+  const dryRun = input.dryRun ?? true;
+  const gracePeriodMs = input.gracePeriodMs ?? 7 * 24 * 60 * 60 * 1000;
+  const maxDeletePerRun = Math.max(1, input.maxDeletePerRun ?? 50);
+  const pinnedKeys = input.pinnedBackupKeys ?? [];
+  const nowFn =
+    typeof input.now === 'function'
+      ? input.now
+      : input.now instanceof Date
+        ? () => input.now as Date
+        : () => new Date();
+
+  const rootDir = path.resolve(input.storeRootDir);
+  const objectsDir = path.resolve(rootDir, 'objects');
+  const gcStatePath = path.join(rootDir, 'orphan-gc-state.json');
+  const cycleId = `gc-${nowFn().toISOString().replace(/[:.]/g, '-')}-${crypto.randomUUID().slice(0, 6)}`;
+
+  const lockResult = await acquireBackupLock({
+    rootDir,
+    cycleId,
+    purpose: 'retention',
+    leaseMs: input.leaseMs ?? DEFAULT_LOCK_LEASE_MS,
+    now: nowFn,
+  });
+
+  if (!lockResult.acquired) {
+    return {
+      status: 'skipped_locked',
+      dryRun,
+      reason: `lock_${lockResult.reason}`,
+      retainedSnapshotCount: 0,
+      retainedReferenceCount: 0,
+      candidates: [],
+      candidateCount: 0,
+      candidateBytes: 0,
+      eligibleCount: 0,
+      deletedKeys: [],
+      failedKeys: [],
+      exclusions: [],
+    };
+  }
+
+  const ownerToken = lockResult.lock.ownerToken;
+  try {
+    const initialSet = await buildRetainedObjectSet(rootDir, pinnedKeys);
+    if (!initialSet.ok) {
+      return {
+        status: 'aborted',
+        dryRun,
+        reason: initialSet.reason,
+        retainedSnapshotCount: 0,
+        retainedReferenceCount: 0,
+        candidates: [],
+        candidateCount: 0,
+        candidateBytes: 0,
+        eligibleCount: 0,
+        deletedKeys: [],
+        failedKeys: [],
+        exclusions: [],
+      };
+    }
+
+    const exclusions: OrphanReclaimResult['exclusions'] = [];
+    const diskObjects = await listFilesRecursiveNoSymlinks(objectsDir, objectsDir, exclusions, rootDir);
+    const prevState =
+      (await readJsonFile<{ firstSeenUnusedAt?: Record<string, string> }>(gcStatePath).catch(() => null)) ?? {};
+    const nextFirstSeen: Record<string, string> = {};
+    const now = nowFn();
+    const nowIso = now.toISOString();
+    const pinnedSet = new Set(pinnedKeys.map((k) => k.replace(/\\/g, '/')));
+
+    const candidates: OrphanReclaimResult['candidates'] = [];
+    const eligibleFiles: { absPath: string; relKey: string; sizeBytes: number }[] = [];
+
+    for (const file of diskObjects) {
+      if (initialSet.referencedKeys.has(file.relKey)) {
+        if (pinnedSet.has(file.relKey)) {
+          exclusions.push({ backupKey: file.relKey, reason: 'pinned' });
+        }
+        continue;
+      }
+
+      const firstSeen = prevState.firstSeenUnusedAt?.[file.relKey] ?? nowIso;
+      nextFirstSeen[file.relKey] = firstSeen;
+      const ageMs = now.getTime() - Date.parse(firstSeen);
+      const eligible = ageMs >= gracePeriodMs;
+
+      candidates.push({
+        backupKey: file.relKey,
+        sizeBytes: file.sizeBytes,
+        firstSeenUnusedAt: firstSeen,
+        eligible,
+      });
+
+      if (eligible) {
+        eligibleFiles.push(file);
+      } else {
+        exclusions.push({ backupKey: file.relKey, reason: 'in_grace' });
+      }
+    }
+
+    const candidateBytes = candidates.reduce((sum, c) => sum + c.sizeBytes, 0);
+    const deletedKeys: string[] = [];
+    const failedKeys: { backupKey: string; error: string }[] = [];
+
+    if (!dryRun && eligibleFiles.length > 0) {
+      // Recheck lock ownership AND refresh retained set right before deleting!
+      const stillOwned = await verifyBackupLockOwnership(rootDir, ownerToken);
+      if (!stillOwned) {
+        return {
+          status: 'aborted',
+          dryRun,
+          reason: 'lease_lost_before_delete',
+          retainedSnapshotCount: initialSet.retainedSnapshotCount,
+          retainedReferenceCount: initialSet.referencedKeys.size,
+          candidates,
+          candidateCount: candidates.length,
+          candidateBytes,
+          eligibleCount: eligibleFiles.length,
+          deletedKeys: [],
+          failedKeys: [],
+          exclusions,
+        };
+      }
+
+      const refreshedSet = await buildRetainedObjectSet(rootDir, pinnedKeys);
+      if (!refreshedSet.ok) {
+        return {
+          status: 'aborted',
+          dryRun,
+          reason: refreshedSet.reason,
+          retainedSnapshotCount: initialSet.retainedSnapshotCount,
+          retainedReferenceCount: initialSet.referencedKeys.size,
+          candidates,
+          candidateCount: candidates.length,
+          candidateBytes,
+          eligibleCount: eligibleFiles.length,
+          deletedKeys: [],
+          failedKeys: [],
+          exclusions,
+        };
+      }
+
+      const toDelete = eligibleFiles.slice(0, maxDeletePerRun);
+      for (const skipped of eligibleFiles.slice(maxDeletePerRun)) {
+        exclusions.push({ backupKey: skipped.relKey, reason: 'batch_limit' });
+      }
+
+      for (const file of toDelete) {
+        if (refreshedSet.referencedKeys.has(file.relKey)) {
+          exclusions.push({ backupKey: file.relKey, reason: 'newly_referenced' });
+          delete nextFirstSeen[file.relKey];
+          continue;
+        }
+        const resolved = path.resolve(file.absPath);
+        if (!resolved.startsWith(objectsDir + path.sep)) {
+          exclusions.push({ backupKey: file.relKey, reason: 'outside_store' });
+          continue;
+        }
+        try {
+          const st = await fs.lstat(resolved);
+          if (st.isSymbolicLink()) {
+            exclusions.push({ backupKey: file.relKey, reason: 'symlink' });
+            continue;
+          }
+          await fs.unlink(resolved);
+          deletedKeys.push(file.relKey);
+          delete nextFirstSeen[file.relKey];
+        } catch (err) {
+          failedKeys.push({
+            backupKey: file.relKey,
+            error: err instanceof Error ? err.message : 'unlink_failed',
+          });
+        }
+      }
+    }
+
+    await atomicWriteJson(gcStatePath, {
+      updatedAt: nowIso,
+      firstSeenUnusedAt: nextFirstSeen,
+    });
+
+    return {
+      status: 'complete',
+      dryRun,
+      retainedSnapshotCount: initialSet.retainedSnapshotCount,
+      retainedReferenceCount: initialSet.referencedKeys.size,
+      candidates,
+      candidateCount: candidates.length,
+      candidateBytes,
+      eligibleCount: eligibleFiles.length,
+      deletedKeys,
+      failedKeys,
+      exclusions,
+    };
+  } finally {
+    await releaseBackupLock({ rootDir, ownerToken, now: nowFn }).catch(() => undefined);
+  }
+}

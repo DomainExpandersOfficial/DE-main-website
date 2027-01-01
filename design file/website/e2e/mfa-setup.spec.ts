@@ -305,3 +305,128 @@ test('R9-01 Case D: token-mode switch clears setup; mobile viewport and failed e
   await expect(page.locator('#gateSubmit')).toHaveText('Sign In');
   await expect(page.locator('#gateEmail')).toBeFocused();
 });
+
+test('R10-01 Test 1: ordinary sign-in locks email and mode controls and blocks duplicate submit', async ({ page }) => {
+  await stubCommonApi(page);
+  let loginCalls = 0;
+  let releaseLogin!: () => void;
+
+  await page.route('**/api/v1/auth/login', async (route) => {
+    loginCalls += 1;
+    await new Promise<void>((resolve) => {
+      releaseLogin = resolve;
+    });
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        mfaRequired: true,
+        enrolled: true,
+        message: 'Authenticator code for account A only.',
+      }),
+    });
+  });
+
+  await page.goto('/admin.html');
+  await page.fill('#gateEmail', 'account-a@example.test');
+  await page.fill('#gatePassword', 'fixture-pass-a');
+  await page.click('#gateSubmit');
+
+  await expect.poll(() => loginCalls).toBe(1);
+  // While A's /auth/login is pending, email, mode switch, and setup MUST be disabled.
+  await expect(page.locator('#gateEmail')).toBeDisabled();
+  await expect(page.locator('#toggleAuthModeBtn')).toBeDisabled();
+  await expect(page.locator('#setupMfaBtn')).toBeDisabled();
+  await expect(page.locator('#gateSubmit')).toBeDisabled();
+  await expect(page.locator('#gateSubmit')).toHaveText('Signing in…');
+
+  // Pressing Enter while busy must NOT send a duplicate login request.
+  await page.keyboard.press('Enter');
+  await page.waitForTimeout(80);
+  expect(loginCalls).toBe(1);
+
+  // Release valid challenge for A -> single code field, NO QR panel, prompt matches A.
+  releaseLogin();
+  await expect(page.locator('#gateTotpWrap')).toBeVisible();
+  await expect(page.locator('#gateMfaSetupWrap')).toBeHidden();
+  await expect(page.locator('#gateError')).toContainText('Authenticator code for account A only.');
+  await expect(page.locator('#gateEmail')).toBeEnabled();
+  await expect(page.locator('#toggleAuthModeBtn')).toBeEnabled();
+  await expect(page.locator('#gateSubmit')).toHaveText('Sign In');
+
+  // Changing email after challenge arrives clears A's challenge prompt immediately.
+  await page.fill('#gateEmail', 'account-b@example.test');
+  await expect(page.locator('#gateTotpWrap')).toBeHidden();
+  await expect(page.locator('#gateError')).toBeHidden();
+});
+
+test('R10-01 Test 2: invalidated in-flight login ignores stale challenge, failure, and recovers on retry', async ({ page }) => {
+  await stubCommonApi(page);
+  let callNum = 0;
+  let releaseFirst!: () => void;
+
+  await page.route('**/api/v1/auth/login', async (route) => {
+    callNum += 1;
+    const n = callNum;
+    if (n === 1) {
+      await new Promise<void>((resolve) => {
+        releaseFirst = resolve;
+      });
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          mfaRequired: true,
+          enrolled: true,
+          message: 'STALE prompt from attempt 1',
+        }),
+      }).catch(() => undefined);
+    }
+    if (n === 2) {
+      return route.fulfill({
+        status: 401,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: { code: 'UNAUTHORIZED', message: 'Invalid email or password.' } }),
+      });
+    }
+    return route.fulfill({
+      status: 201,
+      contentType: 'application/json',
+      body: JSON.stringify({ user: MOCK_USER_B, expiresAt: '2027-01-02T00:00:00.000Z' }),
+    });
+  });
+
+  await page.goto('/admin.html');
+  await page.fill('#gateEmail', 'account-a@example.test');
+  await page.fill('#gatePassword', 'fixture-pass-a');
+  await page.click('#gateSubmit');
+  await expect.poll(() => callNum).toBe(1);
+
+  // Force an account change event while attempt 1 is pending (simulates programmatic/autofill reset).
+  await page.evaluate(() => {
+    const el = document.getElementById('gateEmail') as HTMLInputElement;
+    el.value = 'account-b@example.test';
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await expect(page.locator('#gateEmail')).toBeEnabled();
+  await expect(page.locator('#gateSubmit')).toBeEnabled();
+
+  // Release stale attempt 1 -> MUST NOT reveal A's challenge prompt!
+  releaseFirst();
+  await page.waitForTimeout(80);
+  await expect(page.locator('#gateTotpWrap')).toBeHidden();
+  await expect(page.locator('#gateError')).toBeHidden();
+
+  // Attempt 2 fails with 401 -> controls recover cleanly so user can edit and retry without reloading.
+  await page.fill('#gatePassword', 'wrong-pass');
+  await page.click('#gateSubmit');
+  await expect(page.locator('#gateError')).toContainText('Invalid email or password.');
+  await expect(page.locator('#gateEmail')).toBeEnabled();
+  await expect(page.locator('#toggleAuthModeBtn')).toBeEnabled();
+  await expect(page.locator('#gateSubmit')).toBeEnabled();
+
+  // Attempt 3 succeeds for B.
+  await page.fill('#gatePassword', 'fixture-pass-b');
+  await page.click('#gateSubmit');
+  await expect(page.locator('#adminApp')).toBeVisible();
+});

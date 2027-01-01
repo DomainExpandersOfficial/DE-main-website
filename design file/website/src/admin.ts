@@ -745,6 +745,10 @@ function initGate(onUnlock: (user: StaffProfile) => void): void {
   let activeEnrollEmail: string | null = null;
   let enrollRequestSeq = 0;
   let enrollAbortController: AbortController | null = null;
+  // R10-01: Separate attempt counter for /auth/login, /auth/mfa/verify, and /auth/session.
+  let loginAttemptSeq = 0;
+  let activeLoginAttemptId: number | null = null;
+  let loginAbortController: AbortController | null = null;
   let isSubmitting = false;
   let setupGuidanceVisible = false;
 
@@ -763,22 +767,38 @@ function initGate(onUnlock: (user: StaffProfile) => void): void {
       setupMfaBtn.disabled = enrollInFlight || isSubmitting;
       setupMfaBtn.textContent = enrollInFlight ? 'Starting…' : 'Set up MFA';
     }
+    // R10-01: Lock email & mode switch across ALL in-flight sign-in requests (not only pendingMfaFactorId).
     if (emailInput) {
-      emailInput.disabled = isSubmitting && Boolean(pendingMfaFactorId) && !usingTokenMode;
+      emailInput.disabled = isSubmitting && !usingTokenMode;
     }
     if (toggleModeBtn) {
-      toggleModeBtn.disabled = isSubmitting && Boolean(pendingMfaFactorId) && !usingTokenMode;
+      toggleModeBtn.disabled = isSubmitting;
     }
+  };
+
+  const invalidateActiveLoginAttempt = () => {
+    if (activeLoginAttemptId === null && !loginAbortController) return;
+    loginAttemptSeq += 1;
+    if (loginAbortController) {
+      loginAbortController.abort();
+      loginAbortController = null;
+    }
+    activeLoginAttemptId = null;
+    isSubmitting = false;
+    syncGateControls();
   };
 
   // R9-01: Single centralized reset helper for account-specific MFA setup & challenge UI.
   // Never touches server-side factors, email input value, focus, unrelated errors, or unsaved CMS edits.
-  const resetMfaSetup = (opts: { clearSetupGuidance?: boolean } = {}) => {
+  const resetMfaSetup = (opts: { clearSetupGuidance?: boolean; invalidateLogin?: boolean } = {}) => {
     const clearSetupGuidance = opts.clearSetupGuidance ?? true;
     enrollRequestSeq += 1;
     if (enrollAbortController) {
       enrollAbortController.abort();
       enrollAbortController = null;
+    }
+    if (opts.invalidateLogin) {
+      invalidateActiveLoginAttempt();
     }
     activeEnrollEmail = null;
     pendingMfaFactorId = null;
@@ -799,9 +819,12 @@ function initGate(onUnlock: (user: StaffProfile) => void): void {
     }
     syncGateControls();
   };
-  activeMfaGateReset = resetMfaSetup;
+  activeMfaGateReset = (opts) => resetMfaSetup({ ...opts, invalidateLogin: true });
 
   const handleAccountChanged = () => {
+    if (activeLoginAttemptId !== null) {
+      invalidateActiveLoginAttempt();
+    }
     const currentEmail = normalizeGateEmail(emailInput?.value ?? '');
     const trackedOwner = pendingMfaEmail ?? activeEnrollEmail ?? challengeMfaEmail;
     if (trackedOwner !== null && currentEmail !== trackedOwner) {
@@ -831,6 +854,7 @@ function initGate(onUnlock: (user: StaffProfile) => void): void {
 
   // Switch between Email/Password (+MFA) and raw Identity Provider Token fallback.
   toggleModeBtn?.addEventListener('click', () => {
+    if (isSubmitting) return;
     usingTokenMode = !usingTokenMode;
     if (passwordMode) passwordMode.hidden = usingTokenMode;
     if (tokenMode) tokenMode.hidden = !usingTokenMode;
@@ -838,7 +862,7 @@ function initGate(onUnlock: (user: StaffProfile) => void): void {
     err.hidden = true;
     err.textContent = '';
     setupGuidanceVisible = false;
-    resetMfaSetup({ clearSetupGuidance: false });
+    resetMfaSetup({ clearSetupGuidance: false, invalidateLogin: true });
     (usingTokenMode ? input : emailInput)?.focus();
   });
 
@@ -960,7 +984,7 @@ function initGate(onUnlock: (user: StaffProfile) => void): void {
 
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
-    if (isSubmitting) return;
+    if (isSubmitting || enrollAbortController !== null) return;
     err.hidden = true;
     setupGuidanceVisible = false;
     emailInput?.removeAttribute('aria-invalid');
@@ -968,36 +992,24 @@ function initGate(onUnlock: (user: StaffProfile) => void): void {
     totpInput?.removeAttribute('aria-invalid');
     input.removeAttribute('aria-invalid');
 
-    isSubmitting = true;
-    syncGateControls();
+    // Capture form values & attempt ownership BEFORE disabling controls.
+    const attemptMode = usingTokenMode;
+    const rawEmail = (emailInput?.value ?? '').trim();
+    const attemptEmail = normalizeGateEmail(rawEmail);
+    const password = passwordInput?.value ?? '';
+    const totpCode = (totpInput?.value ?? '').trim();
+    const idToken = input.value.trim();
 
-    try {
-      if (usingTokenMode) {
-        const idToken = input.value.trim();
-        if (idToken.length < 10) {
-          err.textContent = 'Please enter a valid sign-in token.';
-          err.hidden = false;
-          input.setAttribute('aria-invalid', 'true');
-          input.focus();
-          return;
-        }
-        const res = await apiRequest<MeResponse>('/auth/session', {
-          method: 'POST',
-          body: { idToken },
-        });
-        input.value = '';
-        resetMfaSetup({ clearSetupGuidance: true });
-        showApp(res.user);
-        if (dirty) showToast('Signed back in — unsaved edits preserved.');
+    if (attemptMode) {
+      if (idToken.length < 10) {
+        err.textContent = 'Please enter a valid sign-in token.';
+        err.hidden = false;
+        input.setAttribute('aria-invalid', 'true');
+        input.focus();
         return;
       }
-
-      const email = (emailInput?.value ?? '').trim();
-      const normalizedEmail = normalizeGateEmail(email);
-      const password = passwordInput?.value ?? '';
-      const totpCode = (totpInput?.value ?? '').trim();
-
-      if (!email || !email.includes('@')) {
+    } else {
+      if (!rawEmail || !rawEmail.includes('@')) {
         err.textContent = 'Please enter a valid staff email address.';
         err.hidden = false;
         emailInput?.setAttribute('aria-invalid', 'true');
@@ -1011,9 +1023,8 @@ function initGate(onUnlock: (user: StaffProfile) => void): void {
         passwordInput?.focus();
         return;
       }
-
       if (pendingMfaFactorId) {
-        if (pendingMfaEmail !== normalizedEmail) {
+        if (pendingMfaEmail !== attemptEmail) {
           resetMfaSetup({ clearSetupGuidance: false });
           err.textContent = 'Account changed. Sign in or start MFA setup again for this email.';
           err.hidden = false;
@@ -1027,10 +1038,50 @@ function initGate(onUnlock: (user: StaffProfile) => void): void {
           totpInput?.focus();
           return;
         }
+      } else if (totpCode && !/^[0-9]{6}$/.test(totpCode)) {
+        err.textContent = 'Enter the 6-digit code from your authenticator app.';
+        err.hidden = false;
+        totpInput?.setAttribute('aria-invalid', 'true');
+        totpInput?.focus();
+        return;
+      }
+    }
+
+    const attemptId = ++loginAttemptSeq;
+    const controller = new AbortController();
+    activeLoginAttemptId = attemptId;
+    loginAbortController = controller;
+    isSubmitting = true;
+    syncGateControls();
+
+    const isCurrentAttempt = () =>
+      attemptId === loginAttemptSeq &&
+      activeLoginAttemptId === attemptId &&
+      usingTokenMode === attemptMode &&
+      (attemptMode || normalizeGateEmail(emailInput?.value ?? '') === attemptEmail);
+
+    try {
+      if (attemptMode) {
+        const res = await apiRequest<MeResponse>('/auth/session', {
+          method: 'POST',
+          body: { idToken },
+          signal: controller.signal,
+        });
+        if (!isCurrentAttempt()) return;
+        input.value = '';
+        resetMfaSetup({ clearSetupGuidance: true });
+        showApp(res.user);
+        if (dirty) showToast('Signed back in — unsaved edits preserved.');
+        return;
+      }
+
+      if (pendingMfaFactorId) {
         const verified = await apiRequest<MeResponse>('/auth/mfa/verify', {
           method: 'POST',
-          body: { email, password, factorId: pendingMfaFactorId, totpCode },
+          body: { email: rawEmail, password, factorId: pendingMfaFactorId, totpCode },
+          signal: controller.signal,
         });
+        if (!isCurrentAttempt()) return;
         resetMfaSetup({ clearSetupGuidance: true });
         if (passwordInput) passwordInput.value = '';
         showApp(verified.user);
@@ -1038,28 +1089,24 @@ function initGate(onUnlock: (user: StaffProfile) => void): void {
         return;
       }
 
-      const payload: { email: string; password: string; totpCode?: string } = { email, password };
-      if (totpCode) {
-        if (!/^[0-9]{6}$/.test(totpCode)) {
-          err.textContent = 'Enter the 6-digit code from your authenticator app.';
-          err.hidden = false;
-          totpInput?.setAttribute('aria-invalid', 'true');
-          totpInput?.focus();
-          return;
-        }
-        payload.totpCode = totpCode;
-      }
+      const payload: { email: string; password: string; totpCode?: string } = {
+        email: rawEmail,
+        password,
+      };
+      if (totpCode) payload.totpCode = totpCode;
 
       const res = await apiRequest<
         MeResponse | { mfaRequired: true; enrolled: boolean; message?: string }
       >('/auth/login', {
         method: 'POST',
         body: payload,
+        signal: controller.signal,
       });
+      if (!isCurrentAttempt()) return;
 
       if ('mfaRequired' in res && res.mfaRequired) {
         // Existing enrolled authenticator challenge: code prompt only (never QR setup panel).
-        challengeMfaEmail = normalizedEmail;
+        challengeMfaEmail = attemptEmail;
         if (mfaSetupWrap) mfaSetupWrap.hidden = true;
         if (totpWrap) totpWrap.hidden = false;
         err.textContent = res.message || 'Enter the 6-digit code from your authenticator app.';
@@ -1076,6 +1123,8 @@ function initGate(onUnlock: (user: StaffProfile) => void): void {
         showToast('Signed back in — unsaved edits preserved.');
       }
     } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') return;
+      if (!isCurrentAttempt()) return;
       const msg =
         error instanceof ApiError
           ? error.message
@@ -1083,7 +1132,12 @@ function initGate(onUnlock: (user: StaffProfile) => void): void {
       err.textContent = msg;
       err.hidden = false;
       setupGuidanceVisible = false;
-      if (usingTokenMode) {
+      // Release controls before focusing the target input so focus succeeds cleanly.
+      activeLoginAttemptId = null;
+      loginAbortController = null;
+      isSubmitting = false;
+      syncGateControls();
+      if (attemptMode) {
         input.setAttribute('aria-invalid', 'true');
         input.select();
       } else if (totpWrap && !totpWrap.hidden) {
@@ -1094,8 +1148,12 @@ function initGate(onUnlock: (user: StaffProfile) => void): void {
         passwordInput?.focus();
       }
     } finally {
-      isSubmitting = false;
-      syncGateControls();
+      if (activeLoginAttemptId === attemptId) {
+        activeLoginAttemptId = null;
+        loginAbortController = null;
+        isSubmitting = false;
+        syncGateControls();
+      }
     }
   });
 }

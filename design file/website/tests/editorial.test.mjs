@@ -3,6 +3,8 @@ import crypto from 'node:crypto';
 import test from 'node:test';
 import {
   applyReconciliationDecisions,
+  captureImportPreviewSnapshot,
+  diffImportPreviewSnapshot,
   parseAndValidateImportArchive,
   reconcileAllCollections,
   rewriteContentWithRestoredMedia,
@@ -382,4 +384,52 @@ test('R3-02 (behavioral): rewriteContentWithRestoredMedia maps finalized mediaId
   // Original object must NOT be mutated
   assert.equal(original.team[0].photoUrl, 'https://stale.test/old-team.png');
   assert.equal(original.team[0].mediaId, undefined);
+});
+
+test('R4-01 (behavioral): diffImportPreviewSnapshot detects post-preview edits, user change, revision drift, and preview invalidation', () => {
+  const tracker = new TabEditTracker();
+  const snap = captureImportPreviewSnapshot({
+    previewSeq: 3,
+    packageId: 'pkg-1',
+    userId: 'ed-1',
+    siteKey: 'default',
+    baseRevisionId: 'rev-1',
+    tracker,
+  });
+
+  // Unchanged -> fresh
+  const fresh = diffImportPreviewSnapshot(snap, {
+    activePreviewSeq: 3,
+    userId: 'ed-1',
+    siteKey: 'default',
+    baseRevisionId: 'rev-1',
+    tracker,
+  });
+  assert.equal(fresh.stale, false);
+  assert.deepEqual(fresh.changedTabs, []);
+
+  // Edit two tabs after preview -> stale with exact tab names
+  tracker.markEdited('services');
+  tracker.markEdited('faqs');
+  const dirtyDiff = diffImportPreviewSnapshot(snap, {
+    activePreviewSeq: 3,
+    userId: 'ed-1',
+    siteKey: 'default',
+    baseRevisionId: 'rev-1',
+    tracker,
+  });
+  assert.equal(dirtyDiff.stale, true);
+  assert.deepEqual(dirtyDiff.changedTabs, ['services', 'faqs']);
+  assert.match(dirtyDiff.reasons.join(' '), /services, faqs/);
+
+  // User, revision, or previewSeq change -> stale
+  const multiDiff = diffImportPreviewSnapshot(snap, {
+    activePreviewSeq: 4,
+    userId: 'ed-2',
+    siteKey: 'default',
+    baseRevisionId: 'rev-2',
+    tracker,
+  });
+  assert.equal(multiDiff.stale, true);
+  assert.ok(multiDiff.reasons.length >= 4);
 });

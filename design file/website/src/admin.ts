@@ -1,11 +1,9 @@
 import {
   fetchAdminDraftSite,
   getDefaultCmsState,
-  resetCmsState,
   type CmsState,
 } from './data/cmsStore';
 import {
-  clearAllTeamPhotos,
   deleteTeamPhoto,
   exportAllPhotos,
   getTeamPhoto,
@@ -19,13 +17,16 @@ import type { ServiceItem } from './types';
 import { ApiError, apiRequest, setUnauthorizedHandler } from './utils/api';
 import {
   applyReconciliationDecisions,
+  captureImportPreviewSnapshot,
   conflictKey,
+  diffImportPreviewSnapshot,
   parseAndValidateImportArchive,
   reconcileAllCollections,
   rewriteContentWithRestoredMedia,
   TabEditTracker,
   type CollectionName,
   type GenericItem,
+  type ImportPreviewSnapshot,
   type MergeConflict,
   type MultiCollectionReconcileResult,
   type TabBaselineEntry,
@@ -63,10 +64,17 @@ let pendingServerSnapshot: { content: CmsState; revisionId: string | null; revis
 let savingInFlight = false;
 let reconcilingConflict = false;
 let restoringImport = false;
+let unverifiedReset = false;
+let importPreviewSeq = 0;
 let draftLoading = false;
 let draftLoadFailed = false;
 let draftLoadedForUserId: string | null = null;
 let activeRevisionId: string | null = null;
+const SITE_KEY = 'default';
+
+function invalidateImportPreview(): void {
+  importPreviewSeq += 1;
+}
 
 function captureBaselinesFromState(src: CmsState, revisionId: string | null): void {
   (Object.keys(TAB_META) as TabKey[]).forEach((key) => {
@@ -124,22 +132,34 @@ function syncActionButtons(): void {
   const saveBtn = document.getElementById('saveAllBtn') as HTMLButtonElement | null;
   const addBtn = document.getElementById('addItemBtn') as HTMLButtonElement | null;
   const publishBtn = document.getElementById('publishDraftBtn') as HTMLButtonElement | null;
+  const resetBtn = document.getElementById('resetBtn') as HTMLButtonElement | null;
+  const importInput = document.getElementById('importJsonInput') as HTMLInputElement | null;
+  const editorEl = document.getElementById('adminEditor');
   const hasUnresolvedConflict = pendingReconcile !== null;
   const locked = draftLoading || draftLoadFailed || savingInFlight || reconcilingConflict || restoringImport;
 
-  // Block Save while saving, reconciling, restoring, or unresolved conflict remains (R3-01, 1D, 1H).
+  // Block Save while saving, reconciling, restoring, or unresolved conflict remains (R3-01, R4-01, 1D, 1H).
   if (saveBtn) saveBtn.disabled = locked || hasUnresolvedConflict;
   if (addBtn) addBtn.disabled = locked;
+  if (resetBtn) resetBtn.disabled = locked || hasUnresolvedConflict;
+  if (importInput) importInput.disabled = locked || hasUnresolvedConflict;
+  if (editorEl) {
+    // Lock editable fields while restoring an import/reset draft (R4-01, 1.4).
+    if (restoringImport) editorEl.setAttribute('inert', '');
+    else editorEl.removeAttribute('inert');
+  }
   if (publishBtn) {
     const canPublish = Boolean(currentStaff?.permissions.includes('cms:publish'));
     publishBtn.hidden = !canPublish;
-    // Block publishing while any collection has unsaved edits, save/merge/restore is pending, or conflicts exist (NEW-02, R3-01).
-    publishBtn.disabled = locked || hasUnresolvedConflict || editTracker.dirtyCount() > 0 || !currentDraftRevisionId;
-    publishBtn.title = hasUnresolvedConflict
-      ? 'Resolve all pending conflicts before publishing.'
-      : editTracker.dirtyCount() > 0
-        ? 'Save all edited tabs before publishing.'
-        : '';
+    // Block publishing while any collection has unsaved edits, save/merge/restore is pending, unverified reset occurred, or conflicts exist (NEW-02, R3-01, R4-01, R4-02).
+    publishBtn.disabled = locked || hasUnresolvedConflict || unverifiedReset || editTracker.dirtyCount() > 0 || !currentDraftRevisionId;
+    publishBtn.title = unverifiedReset
+      ? 'Reconcile and reload the unverified reset draft before publishing.'
+      : hasUnresolvedConflict
+        ? 'Resolve all pending conflicts before publishing.'
+        : editTracker.dirtyCount() > 0
+          ? 'Save all edited tabs before publishing.'
+          : '';
   }
 }
 
@@ -450,6 +470,7 @@ function renderEditor(): void {
         current.mediaId = uploaded.mediaId;
         current.photoUrl = uploaded.url;
         markTabDirty('team');
+        invalidateImportPreview();
         await hydrateAdminTeamPhotos();
         renderEditor();
         showToast(`Photo uploaded & verified for ${current.name}. Save tab to persist in draft.`);
@@ -497,6 +518,7 @@ function renderEditor(): void {
         current.mediaId = uploaded.mediaId;
         current.imageUrl = uploaded.url;
         markTabDirty('projects');
+        invalidateImportPreview();
         await hydrateAdminProjectPhotos();
         renderEditor();
         showToast(`Image uploaded & verified for ${current.title}. Save tab to persist in draft.`);
@@ -781,6 +803,7 @@ async function loadServerDraft(user: StaffProfile, forceReload = false): Promise
     pendingReconcile = null;
     pendingServerSnapshot = null;
     reconcilingConflict = false;
+    invalidateImportPreview();
     dirty = false;
     currentDraftRevisionId = null;
     activeRevisionId = null;
@@ -827,6 +850,7 @@ async function loadServerDraft(user: StaffProfile, forceReload = false): Promise
     editTracker.resetAll();
     pendingReconcile = null;
     pendingServerSnapshot = null;
+    unverifiedReset = false;
     dirty = false;
     captureBaselinesFromState(state, currentDraftRevisionId);
     updateCounts();
@@ -1354,16 +1378,26 @@ function presentReconcileBanner(result: MultiCollectionReconcileResult, revision
     showToast('Exported CMS JSON backup.');
   });
 
-  // NEW-01 / R3-03 / R3-02: Strict archive validation, preview, photo upload/finalize with checkpointed retry, and atomic draft import.
+  // NEW-01 / R3-03 / R3-02 / R4-01: Strict archive validation, snapshot-bound preview,
+  // post-preview edit recheck before first write, photo upload/finalize with checkpointed retry, and atomic draft import.
   const importAssetCheckpoints = new Map<string, { mediaId: string; url: string }>();
 
   document.getElementById('importJsonInput')?.addEventListener('change', async (e) => {
     const inputEl = e.target as HTMLInputElement;
     const file = inputEl.files?.[0];
-    if (!file) return;
+    if (!file || !currentStaff || restoringImport || savingInFlight || reconcilingConflict || pendingReconcile !== null) {
+      inputEl.value = '';
+      return;
+    }
+    const thisPreviewSeq = ++importPreviewSeq;
+    const userAtSelection = currentStaff.id;
     try {
       const rawText = await file.text();
       const result = await parseAndValidateImportArchive(rawText, state);
+      // R4-01 (1.2): Ignore late validation results from superseded archive selections or user changes.
+      if (thisPreviewSeq !== importPreviewSeq || currentStaff?.id !== userAtSelection) {
+        return;
+      }
       if (!result.ok) {
         setBanner(
           'error',
@@ -1375,27 +1409,47 @@ function presentReconcileBanner(result: MultiCollectionReconcileResult, revision
       }
 
       const { diff, content, format, photoBindings, packageId } = result;
-      const baseLabel = currentDraftRevisionId ? escapeHtml(currentDraftRevisionId) : 'initial draft (none)';
-      const hasUnsaved = editTracker.dirtyCount() > 0;
-      const extraMediaNote =
-        diff.cloudMediaRefsCount || diff.externalMediaRefsCount
-          ? ` (${diff.cloudMediaRefsCount} cloud ref(s), ${diff.externalMediaRefsCount} external URL(s))`
-          : '';
+      let activeSnapshot: ImportPreviewSnapshot = captureImportPreviewSnapshot({
+        previewSeq: thisPreviewSeq,
+        packageId,
+        userId: userAtSelection,
+        siteKey: SITE_KEY,
+        baseRevisionId: currentDraftRevisionId,
+        tracker: editTracker,
+      });
 
-      const renderPreviewBanner = (errorHtml?: string, isConflict = false) => {
+      const renderPreviewBanner = (
+        opts: { errorHtml?: string; isConflict?: boolean; staleReasons?: string[] } = {}
+      ) => {
+        const { errorHtml, isConflict = false, staleReasons = [] } = opts;
+        const baseLabel = activeSnapshot.baseRevisionId
+          ? escapeHtml(activeSnapshot.baseRevisionId)
+          : 'initial draft (none)';
+        const dirtyNow = editTracker.dirtyTabs();
+        const requireOverwriteConfirm = dirtyNow.length > 0 || staleReasons.length > 0;
+        const extraMediaNote =
+          diff.cloudMediaRefsCount || diff.externalMediaRefsCount
+            ? ` (${diff.cloudMediaRefsCount} cloud ref(s), ${diff.externalMediaRefsCount} external URL(s))`
+            : '';
+        const staleHtml =
+          staleReasons.length > 0
+            ? `<div style="margin-bottom:6px;"><strong>Preview invalidated — editor changed after preview:</strong><ul style="margin:4px 0 0 18px;padding:0;">${staleReasons.map((r) => `<li>${escapeHtml(r)}</li>`).join('')}</ul></div>`
+            : '';
+
         setBanner(
-          errorHtml ? 'error' : 'info',
-          (errorHtml ? `${errorHtml}<div style="margin-top:8px;"></div>` : '') +
+          errorHtml || staleReasons.length > 0 ? 'error' : 'info',
+          staleHtml +
+            (errorHtml ? `${errorHtml}<div style="margin-top:8px;"></div>` : '') +
             `<strong>Archive validated (${format.toUpperCase()}) → Destination: Server Working Draft (base: <code>${baseLabel}</code>):</strong><br/>` +
             `${diff.addedIds.length} added, ${diff.changedIds.length} changed, ${diff.removedIds.length} removed, ` +
             `${diff.photosCount} embedded photo(s) checksum- &amp; signature-verified${extraMediaNote}.` +
-            (hasUnsaved
-              ? `<label style="display:block;margin-top:8px;font-size:12px;"><input type="checkbox" id="confirmImportOverwriteChk" /> I understand my ${editTracker.dirtyCount()} unsaved tab(s) will be replaced when the imported draft loads.</label>`
+            (requireOverwriteConfirm
+              ? `<label style="display:block;margin-top:8px;font-size:12px;"><input type="checkbox" id="confirmImportOverwriteChk" /> I confirm replacing my current editor work (${dirtyNow.length > 0 ? escapeHtml(dirtyNow.join(', ')) : 'latest preview state'}) with this draft import.</label>`
               : '') +
             `<div style="margin-top:8px;display:flex;flex-wrap:wrap;gap:8px;align-items:center;">` +
             (isConflict
               ? `<button type="button" id="reloadImportDraftBtn" class="btn btn-sm btn-primary">Reload Server Draft &amp; Re-Preview</button>`
-              : `<button type="button" id="confirmImportDraftBtn" class="btn btn-sm btn-primary" ${hasUnsaved ? 'disabled' : ''}>${errorHtml ? 'Retry Import as Draft Revision' : 'Import as Draft Revision'}</button>`) +
+              : `<button type="button" id="confirmImportDraftBtn" class="btn btn-sm btn-primary" ${requireOverwriteConfirm ? 'disabled' : ''}>${errorHtml ? 'Retry Import as Draft Revision' : 'Import as Draft Revision'}</button>`) +
             `<button type="button" id="cancelImportDraftBtn" class="btn btn-sm admin-btn-outline">Cancel</button>` +
             `<span id="importProgressNote" style="font-size:12px;color:#5a6a62;"></span>` +
             `</div>`
@@ -1408,10 +1462,12 @@ function presentReconcileBanner(result: MultiCollectionReconcileResult, revision
         });
 
         document.getElementById('cancelImportDraftBtn')?.addEventListener('click', () => {
+          invalidateImportPreview();
           setBanner(null, '');
         });
 
         document.getElementById('reloadImportDraftBtn')?.addEventListener('click', () => {
+          invalidateImportPreview();
           if (currentStaff) void loadServerDraft(currentStaff, true);
         });
 
@@ -1421,8 +1477,35 @@ function presentReconcileBanner(result: MultiCollectionReconcileResult, revision
       };
 
       const runImportRestore = async () => {
-        if (!currentStaff || restoringImport) return;
-        const userAtStart = currentStaff.id;
+        if (!currentStaff || restoringImport || savingInFlight || reconcilingConflict || pendingReconcile !== null) {
+          return;
+        }
+
+        // R4-01 (1.3): Recheck preview snapshot against live edit counters, user, site, and revision BEFORE any write!
+        const check = diffImportPreviewSnapshot(activeSnapshot, {
+          activePreviewSeq: importPreviewSeq,
+          userId: currentStaff.id,
+          siteKey: SITE_KEY,
+          baseRevisionId: currentDraftRevisionId,
+          tracker: editTracker,
+        });
+        if (check.stale) {
+          const freshSeq = ++importPreviewSeq;
+          activeSnapshot = captureImportPreviewSnapshot({
+            previewSeq: freshSeq,
+            packageId,
+            userId: currentStaff.id,
+            siteKey: SITE_KEY,
+            baseRevisionId: currentDraftRevisionId,
+            tracker: editTracker,
+          });
+          renderPreviewBanner({ staleReasons: check.reasons });
+          showToast('Import paused: editor changed after preview. Review and approve again.');
+          return;
+        }
+
+        const approvedBaseRevision = activeSnapshot.baseRevisionId;
+        const userAtStart = activeSnapshot.userId;
         const btn = document.getElementById('confirmImportDraftBtn') as HTMLButtonElement | null;
         const progressEl = document.getElementById('importProgressNote');
         if (btn) btn.disabled = true;
@@ -1456,10 +1539,17 @@ function presentReconcileBanner(result: MultiCollectionReconcileResult, revision
               type: binding.photo.mimeType,
             });
             const uploaded = await uploadPublicImage(photoFile, binding.ownerCollection, binding.ownerId);
-            if (currentStaff?.id !== userAtStart) return;
+            if (currentStaff?.id !== userAtStart || currentDraftRevisionId !== approvedBaseRevision) {
+              throw new Error('Session or draft revision changed during upload. Previous edits preserved.');
+            }
             const entry = { mediaId: uploaded.mediaId, url: uploaded.url };
             importAssetCheckpoints.set(checkpointKey, entry);
             uploadedByKey.set(binding.key, entry);
+          }
+
+          // R4-01 (1.4): Recheck user and base revision again immediately before draft commit!
+          if (currentStaff?.id !== userAtStart || currentDraftRevisionId !== approvedBaseRevision) {
+            throw new Error('Session or draft revision changed before import commit. Previous edits preserved.');
           }
 
           // 2G: Rewrite mediaId + display URLs on a cloned content object before committing.
@@ -1473,7 +1563,7 @@ function presentReconcileBanner(result: MultiCollectionReconcileResult, revision
             {
               method: 'POST',
               body: {
-                baseRevision: currentDraftRevisionId,
+                baseRevision: approvedBaseRevision,
                 content: rewrittenContent,
                 changeSummary: `Imported ${format} backup archive (${photoBindings.length} photo${photoBindings.length === 1 ? '' : 's'} restored)`,
               },
@@ -1484,6 +1574,7 @@ function presentReconcileBanner(result: MultiCollectionReconcileResult, revision
           for (const binding of photoBindings) {
             importAssetCheckpoints.delete(`${packageId}:${binding.key}:${binding.photo.sha256}`);
           }
+          invalidateImportPreview();
 
           // 2H: Reload & verify returned draft through GET /admin/site; published site untouched.
           await loadServerDraft(currentStaff, true);
@@ -1500,7 +1591,10 @@ function presentReconcileBanner(result: MultiCollectionReconcileResult, revision
             checkpointCount > 0
               ? ` (${checkpointCount}/${photoBindings.length} finalized photo(s) saved for safe retry.)`
               : '';
-          renderPreviewBanner(`<strong>Import stopped:</strong> ${escapeHtml(msg + retryHint)}`, isConflict);
+          renderPreviewBanner({
+            errorHtml: `<strong>Import stopped:</strong> ${escapeHtml(msg + retryHint)}`,
+            isConflict,
+          });
           showToast(msg);
         } finally {
           restoringImport = false;
@@ -1510,21 +1604,221 @@ function presentReconcileBanner(result: MultiCollectionReconcileResult, revision
 
       renderPreviewBanner();
     } catch {
-      showToast('Could not read the selected archive file.');
+      if (thisPreviewSeq === importPreviewSeq) {
+        showToast('Could not read the selected archive file.');
+      }
     } finally {
       inputEl.value = '';
     }
   });
 
-  document.getElementById('resetBtn')?.addEventListener('click', async () => {
-    if (!window.confirm('Reset all CMS data and uploaded photos back to default?')) return;
-    await clearAllTeamPhotos().catch(() => undefined);
-    state = resetCmsState();
-    await Promise.all([hydrateAdminTeamPhotos(), hydrateAdminProjectPhotos()]);
-    renderEditor();
-    updateCounts();
-    setStatus('Reset to defaults', false);
-    showToast('CMS reset to default site data.');
+  // R4-02 (2.1–2.4): Reset working draft to defaults via a recoverable DRAFT server revision.
+  // NEVER clears local photos, cloud assets, previous revision, or the active published pointer.
+  document.getElementById('resetBtn')?.addEventListener('click', () => {
+    if (!currentStaff || restoringImport || savingInFlight || reconcilingConflict || pendingReconcile !== null) {
+      return;
+    }
+
+    const defaultContent = getDefaultCmsState();
+    const countsSummary = (Object.keys(TAB_META) as TabKey[])
+      .map((k) => `${k}: ${defaultContent[k].length}`)
+      .join(', ');
+    const priorActiveRevId = activeRevisionId;
+    const thisPreviewSeq = ++importPreviewSeq;
+    let resetSnapshot: ImportPreviewSnapshot = captureImportPreviewSnapshot({
+      previewSeq: thisPreviewSeq,
+      packageId: 'reset-defaults',
+      userId: currentStaff.id,
+      siteKey: SITE_KEY,
+      baseRevisionId: currentDraftRevisionId,
+      tracker: editTracker,
+    });
+
+    const renderResetBanner = (
+      opts: { errorHtml?: string; isConflict?: boolean; staleReasons?: string[] } = {}
+    ) => {
+      const { errorHtml, isConflict = false, staleReasons = [] } = opts;
+      const dirtyNow = editTracker.dirtyTabs();
+      const requireOverwriteConfirm = dirtyNow.length > 0 || staleReasons.length > 0;
+      const baseLabel = resetSnapshot.baseRevisionId
+        ? escapeHtml(resetSnapshot.baseRevisionId)
+        : 'initial draft (none)';
+      const staleHtml =
+        staleReasons.length > 0
+          ? `<div style="margin-bottom:6px;"><strong>Reset preview invalidated — editor changed:</strong><ul style="margin:4px 0 0 18px;padding:0;">${staleReasons.map((r) => `<li>${escapeHtml(r)}</li>`).join('')}</ul></div>`
+          : '';
+
+      setBanner(
+        errorHtml || staleReasons.length > 0 ? 'error' : 'conflict',
+        staleHtml +
+          (errorHtml ? `${errorHtml}<div style="margin-top:8px;"></div>` : '') +
+          `<strong>Reset draft to defaults (base: <code>${baseLabel}</code>):</strong><br/>` +
+          `Affected collections (${escapeHtml(countsSummary)}). ` +
+          `Creates a new <strong>DRAFT</strong> revision — <strong>Publishing is separate</strong>, and local/cloud photos &amp; prior revisions are preserved.` +
+          (requireOverwriteConfirm
+            ? `<label style="display:block;margin-top:8px;font-size:12px;"><input type="checkbox" id="confirmResetOverwriteChk" /> I confirm replacing my current editor work (${dirtyNow.length > 0 ? escapeHtml(dirtyNow.join(', ')) : 'latest state'}) with a default draft.</label>`
+            : '') +
+          `<div style="margin-top:8px;display:flex;flex-wrap:wrap;gap:8px;align-items:center;">` +
+          (isConflict
+            ? `<button type="button" id="reloadResetDraftBtn" class="btn btn-sm btn-primary">Reload Server Draft &amp; Re-Preview</button>`
+            : `<button type="button" id="confirmResetDraftBtn" class="btn btn-sm admin-btn-danger" ${requireOverwriteConfirm ? 'disabled' : ''}>Confirm Reset Draft</button>`) +
+          `<button type="button" id="cancelResetDraftBtn" class="btn btn-sm admin-btn-outline">Cancel</button>` +
+          `</div>`
+      );
+
+      const chk = document.getElementById('confirmResetOverwriteChk') as HTMLInputElement | null;
+      const confirmBtn = document.getElementById('confirmResetDraftBtn') as HTMLButtonElement | null;
+      chk?.addEventListener('change', () => {
+        if (confirmBtn) confirmBtn.disabled = !chk.checked;
+      });
+      document.getElementById('cancelResetDraftBtn')?.addEventListener('click', () => {
+        invalidateImportPreview();
+        setBanner(null, '');
+      });
+      document.getElementById('reloadResetDraftBtn')?.addEventListener('click', () => {
+        invalidateImportPreview();
+        if (currentStaff) void loadServerDraft(currentStaff, true);
+      });
+      confirmBtn?.addEventListener('click', () => {
+        void executeServerReset();
+      });
+    };
+
+    const executeServerReset = async () => {
+      if (!currentStaff || restoringImport || savingInFlight || reconcilingConflict || pendingReconcile !== null) {
+        return;
+      }
+      const check = diffImportPreviewSnapshot(resetSnapshot, {
+        activePreviewSeq: importPreviewSeq,
+        userId: currentStaff.id,
+        siteKey: SITE_KEY,
+        baseRevisionId: currentDraftRevisionId,
+        tracker: editTracker,
+      });
+      if (check.stale) {
+        resetSnapshot = captureImportPreviewSnapshot({
+          previewSeq: ++importPreviewSeq,
+          packageId: 'reset-defaults',
+          userId: currentStaff.id,
+          siteKey: SITE_KEY,
+          baseRevisionId: currentDraftRevisionId,
+          tracker: editTracker,
+        });
+        renderResetBanner({ staleReasons: check.reasons });
+        showToast('Reset paused: editor changed after preview. Review and confirm again.');
+        return;
+      }
+
+      // 2.2: Validate stable unique IDs across all 7 collections before sending.
+      for (const col of Object.keys(TAB_META) as TabKey[]) {
+        const seen = new Set<string>();
+        for (const item of defaultContent[col] as unknown as GenericItem[]) {
+          if (!item.id || seen.has(item.id)) {
+            renderResetBanner({
+              errorHtml: `<strong>Default schema validation failed:</strong> invalid or duplicate ID in ${escapeHtml(col)}.`,
+            });
+            return;
+          }
+          seen.add(item.id);
+        }
+      }
+
+      const confirmBtn = document.getElementById('confirmResetDraftBtn') as HTMLButtonElement | null;
+      if (confirmBtn) confirmBtn.disabled = true;
+      restoringImport = true;
+      syncActionButtons();
+
+      let committedRev: { revisionId: string; revisionNumber: number } | null = null;
+      try {
+        committedRev = await apiRequest<{ revisionId: string; revisionNumber: number }>(
+          '/admin/revisions/import',
+          {
+            method: 'POST',
+            body: {
+              baseRevision: resetSnapshot.baseRevisionId,
+              content: defaultContent,
+              changeSummary: 'Reset working draft to defaults',
+            },
+          }
+        );
+
+        // 2.3: Reload GET /admin/site and verify revision.id, collections, and unchanged activeRevisionId!
+        const verified = await fetchAdminDraftSite();
+        const revMatches = verified.revisionId === committedRev.revisionId;
+        const pubUnchanged =
+          priorActiveRevId === null || verified.activeRevisionId === priorActiveRevId;
+        const collectionsMatch = Boolean(
+          verified.content &&
+            (Object.keys(TAB_META) as TabKey[]).every(
+              (col) => verified.content![col].length === defaultContent[col].length
+            )
+        );
+
+        if (!revMatches || !pubUnchanged || !collectionsMatch || !verified.content) {
+          unverifiedReset = true;
+          setBanner(
+            'error',
+            `<strong>Unverified reset:</strong> Draft revision ${escapeHtml(committedRev.revisionId)} was created, ` +
+              `but server verification failed (${!revMatches ? 'revision ID mismatch' : !pubUnchanged ? 'published pointer changed' : 'collection mismatch'}). ` +
+              `Publishing is blocked until reconciled. ` +
+              `<button type="button" id="reconcileResetBtn" class="btn btn-sm admin-btn-outline" style="margin-left:8px;">Reload Server Draft</button>`
+          );
+          document.getElementById('reconcileResetBtn')?.addEventListener('click', () => {
+            if (currentStaff) void loadServerDraft(currentStaff, true);
+          });
+          setStatus('Reset unverified — reload required', true);
+          return;
+        }
+
+        // Only clear dirty flags and show success AFTER server verification passes (2.3)!
+        invalidateImportPreview();
+        unverifiedReset = false;
+        activeRevisionId = verified.activeRevisionId;
+        currentDraftRevisionId = verified.revisionId;
+        state = verified.content;
+        editTracker.resetAll();
+        dirty = false;
+        captureBaselinesFromState(state, currentDraftRevisionId);
+        renderEditor();
+        updateCounts();
+        setBanner(null, '');
+        setStatus(`Draft reset · rev-${committedRev.revisionNumber}`, false);
+        showToast(`Reset saved as draft rev-${committedRev.revisionNumber}. Published site unchanged.`);
+      } catch (err) {
+        if (committedRev) {
+          unverifiedReset = true;
+          setBanner(
+            'error',
+            `<strong>Unverified reset:</strong> Revision ${escapeHtml(committedRev.revisionId)} was committed, ` +
+              `but reloading from the server failed. Publishing is blocked until reloaded. ` +
+              `<button type="button" id="reconcileResetBtn" class="btn btn-sm admin-btn-outline" style="margin-left:8px;">Reload Server Draft</button>`
+          );
+          document.getElementById('reconcileResetBtn')?.addEventListener('click', () => {
+            if (currentStaff) void loadServerDraft(currentStaff, true);
+          });
+          setStatus('Reset unverified — reload required', true);
+          return;
+        }
+        const isConflict = err instanceof ApiError && err.status === 409;
+        const isTimeout = err instanceof ApiError && err.status === 0;
+        const msg =
+          isTimeout
+            ? 'Reset request timed out. Check revision history / reload before retrying — local photos and edits are preserved.'
+            : err instanceof ApiError
+              ? err.message
+              : 'Unable to reset draft. Previous state and local photos are preserved.';
+        renderResetBanner({
+          errorHtml: `<strong>Reset stopped:</strong> ${escapeHtml(msg)}`,
+          isConflict: isConflict || isTimeout,
+        });
+        showToast(msg);
+      } finally {
+        restoringImport = false;
+        syncActionButtons();
+      }
+    };
+
+    renderResetBanner();
   });
 
   window.addEventListener('beforeunload', (e) => {

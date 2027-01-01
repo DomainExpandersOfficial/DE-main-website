@@ -941,3 +941,94 @@ export function rewriteContentWithRestoredMedia(
   }
   return cloned;
 }
+
+export interface ImportPreviewSnapshot {
+  previewSeq: number;
+  packageId: string;
+  userId: string;
+  siteKey: string;
+  baseRevisionId: string | null;
+  editVersions: Map<CollectionName, number>;
+}
+
+export interface ImportPreviewDiff {
+  stale: boolean;
+  reasons: string[];
+  changedTabs: CollectionName[];
+}
+
+/**
+ * R4-01 (1.2): Captures the exact preview identity and per-tab edit counters
+ * so confirmation cannot silently apply against modified editor work or a new revision.
+ */
+export function captureImportPreviewSnapshot(input: {
+  previewSeq: number;
+  packageId: string;
+  userId: string;
+  siteKey: string;
+  baseRevisionId: string | null;
+  tracker: TabEditTracker;
+}): ImportPreviewSnapshot {
+  const editVersions = new Map<CollectionName, number>();
+  for (const col of REQUIRED_COLLECTIONS) {
+    editVersions.set(col, input.tracker.getVersion(col));
+  }
+  return {
+    previewSeq: input.previewSeq,
+    packageId: input.packageId,
+    userId: input.userId,
+    siteKey: input.siteKey,
+    baseRevisionId: input.baseRevisionId,
+    editVersions,
+  };
+}
+
+/**
+ * R4-01 (1.3): Compares a captured preview snapshot against live editor state
+ * BEFORE any media upload or draft write begins.
+ */
+export function diffImportPreviewSnapshot(
+  snapshot: ImportPreviewSnapshot,
+  live: {
+    activePreviewSeq: number;
+    userId: string | null;
+    siteKey: string;
+    baseRevisionId: string | null;
+    tracker: TabEditTracker;
+  }
+): ImportPreviewDiff {
+  const reasons: string[] = [];
+  const changedTabs: CollectionName[] = [];
+
+  if (snapshot.previewSeq !== live.activePreviewSeq) {
+    reasons.push('A newer archive preview or file change invalidated this confirmation.');
+  }
+  if (snapshot.userId !== live.userId) {
+    reasons.push('Signed-in user changed since the archive was previewed.');
+  }
+  if (snapshot.siteKey !== live.siteKey) {
+    reasons.push('Target site changed since the archive was previewed.');
+  }
+  if (snapshot.baseRevisionId !== live.baseRevisionId) {
+    reasons.push(
+      `Working draft revision changed (${snapshot.baseRevisionId ?? 'none'} → ${live.baseRevisionId ?? 'none'}).`
+    );
+  }
+
+  for (const col of REQUIRED_COLLECTIONS) {
+    const prev = snapshot.editVersions.get(col) ?? 0;
+    const curr = live.tracker.getVersion(col);
+    if (curr !== prev) {
+      changedTabs.push(col);
+    }
+  }
+  if (changedTabs.length > 0) {
+    reasons.push(`Unsaved edits changed after preview in: ${changedTabs.join(', ')}.`);
+  }
+
+  return {
+    stale: reasons.length > 0,
+    reasons,
+    changedTabs,
+  };
+}

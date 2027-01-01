@@ -569,3 +569,170 @@ test('T06: public site honors empty published services & second-session publish;
   await expect(mobilePage.getByRole('button', { name: 'Save Update' })).toBeVisible();
   await mobileCtx.close();
 });
+
+test('R4-01 / T01: editing two tabs after import preview stops writes until fresh approval; cancel preserves edits', async ({ page }) => {
+  await mockAuth(page);
+  const rev1 = makeSiteContent({
+    services: [{ ...(makeSiteContent().services as Array<Record<string, unknown>>)[0], title: 'Server Title' }],
+    faqs: [{ ...(makeSiteContent().faqs as Array<Record<string, unknown>>)[0], question: 'Server Q' }],
+  });
+  let currentRev = { id: 'rev-1', num: 1, content: rev1 };
+
+  await page.route('**/api/v1/admin/site', async (route) => {
+    await route.fulfill({ json: wrapAdminSite(currentRev.id, currentRev.num, 'rev-1', currentRev.content) });
+  });
+
+  const importBodies: Array<Record<string, unknown>> = [];
+  await page.route('**/api/v1/admin/revisions/import', async (route) => {
+    const body = route.request().postDataJSON() as Record<string, unknown>;
+    importBodies.push(body);
+    currentRev = {
+      id: 'rev-2',
+      num: 2,
+      content: body.content as ReturnType<typeof makeSiteContent>,
+    };
+    await route.fulfill({ status: 201, json: { revisionId: 'rev-2', revisionNumber: 2, status: 'DRAFT' } });
+  });
+
+  await page.goto('/admin.html');
+  await expect(page.locator('#saveStatus')).toContainText('rev-1');
+
+  // Preview a valid zero-photo archive while editor is CLEAN
+  const archivedContent = makeSiteContent({
+    services: [{ ...(rev1.services as Array<Record<string, unknown>>)[0], title: 'Archived Title' }],
+  });
+  const archive = {
+    schemaVersion: 2,
+    status: 'complete',
+    counts: makeArchiveCounts(archivedContent, 0),
+    content: archivedContent,
+    photos: [],
+  };
+  await page.locator('#importJsonInput').setInputFiles({
+    name: 'valid-archive.json',
+    mimeType: 'application/json',
+    buffer: Buffer.from(JSON.stringify(archive)),
+  });
+  await expect(page.locator('#confirmImportDraftBtn')).toBeEnabled();
+
+  // Edit TWO tabs AFTER preview was generated!
+  const svcTitle = page.locator('[data-field="title"]').first();
+  await svcTitle.fill('New unsaved AFTER preview');
+  await page.locator('[data-tab="faqs"]').click();
+  const faqQ = page.locator('[data-field="question"]').first();
+  await faqQ.fill('New FAQ AFTER preview');
+
+  // Clicking Confirm MUST STOP before ANY write and list BOTH changed tabs!
+  await page.locator('#confirmImportDraftBtn').click();
+  await expect(page.locator('#adminSyncBanner')).toContainText('services');
+  await expect(page.locator('#adminSyncBanner')).toContainText('faqs');
+  await expect(page.locator('#confirmImportOverwriteChk')).toBeVisible();
+  await expect(page.locator('#confirmImportDraftBtn')).toBeDisabled();
+  expect(importBodies).toHaveLength(0);
+
+  // Cancel MUST preserve BOTH edits untouched!
+  await page.locator('#cancelImportDraftBtn').click();
+  await expect(faqQ).toHaveValue('New FAQ AFTER preview');
+  await page.locator('[data-tab="services"]').click();
+  await expect(svcTitle).toHaveValue('New unsaved AFTER preview');
+  expect(importBodies).toHaveLength(0);
+
+  // Re-open archive -> overwrite checkbox required -> explicitly approve -> creates JUST 1 draft!
+  await page.locator('#importJsonInput').setInputFiles({
+    name: 'valid-archive.json',
+    mimeType: 'application/json',
+    buffer: Buffer.from(JSON.stringify(archive)),
+  });
+  await expect(page.locator('#confirmImportDraftBtn')).toBeDisabled();
+  await page.locator('#confirmImportOverwriteChk').check();
+  await expect(page.locator('#confirmImportDraftBtn')).toBeEnabled();
+  await page.locator('#confirmImportDraftBtn').click();
+  await expect(page.locator('#saveStatus')).toContainText('rev-2');
+  await expect(svcTitle).toHaveValue('Archived Title');
+  expect(importBodies).toHaveLength(1);
+  expect(importBodies[0].baseRevision).toBe('rev-1');
+});
+
+test('R4-02 / T02: reset saves a recoverable draft revision, keeps published site unchanged, and preserves state on failure/409', async ({ browser }) => {
+  const ctx1 = await browser.newContext();
+  const page = await ctx1.newPage();
+  await mockAuth(page);
+
+  let serverDraft = {
+    id: 'rev-1',
+    num: 1,
+    activeId: 'rev-1',
+    content: makeSiteContent({
+      services: [{ ...(makeSiteContent().services as Array<Record<string, unknown>>)[0], title: 'Server Title' }],
+    }),
+  };
+  let nextMode: 'ok' | '409' = '409';
+  const importBodies: Array<Record<string, unknown>> = [];
+
+  const bindRoutes = async (target: Page) => {
+    await target.route('**/api/v1/admin/site', async (route) => {
+      await route.fulfill({
+        json: wrapAdminSite(serverDraft.id, serverDraft.num, serverDraft.activeId, serverDraft.content),
+      });
+    });
+    await target.route('**/api/v1/admin/revisions/import', async (route) => {
+      const body = route.request().postDataJSON() as Record<string, unknown>;
+      importBodies.push(body);
+      if (nextMode === '409') {
+        await route.fulfill({ status: 409, json: { error: { code: 'CONFLICT', message: 'Draft changed' } } });
+        return;
+      }
+      serverDraft = {
+        id: 'rev-2',
+        num: 2,
+        activeId: 'rev-1', // Published pointer MUST stay rev-1!
+        content: body.content as ReturnType<typeof makeSiteContent>,
+      };
+      await route.fulfill({ status: 201, json: { revisionId: 'rev-2', revisionNumber: 2, status: 'DRAFT' } });
+    });
+  };
+  await bindRoutes(page);
+
+  await page.goto('/admin.html');
+  await expect(page.locator('#saveStatus')).toContainText('rev-1');
+  const titleInput = page.locator('[data-field="title"]').first();
+  await expect(titleInput).toHaveValue('Server Title');
+
+  // Preview reset -> cancel leaves server & local state untouched
+  await page.locator('#resetBtn').click();
+  await expect(page.locator('#adminSyncBanner')).toContainText('Publishing is separate');
+  await page.locator('#cancelResetDraftBtn').click();
+  await expect(titleInput).toHaveValue('Server Title');
+  expect(importBodies).toHaveLength(0);
+
+  // 409 conflict preserves previous state ("Server Title")
+  await page.locator('#resetBtn').click();
+  await page.locator('#confirmResetDraftBtn').click();
+  await expect(page.locator('#adminSyncBanner')).toContainText('Draft changed');
+  await expect(titleInput).toHaveValue('Server Title');
+  expect(importBodies).toHaveLength(1);
+
+  // Successful reset creates DRAFT rev-2 leaving activeRevisionId === rev-1
+  nextMode = 'ok';
+  await page.locator('#resetBtn').click();
+  await page.locator('#confirmResetDraftBtn').click();
+  await expect(page.locator('#saveStatus')).toContainText('rev-2');
+  await expect(titleInput).not.toHaveValue('Server Title');
+  const expectedDefaultTitle = await titleInput.inputValue();
+  expect(importBodies).toHaveLength(2);
+  expect(importBodies[1].baseRevision).toBe('rev-1');
+  expect(String(importBodies[1].changeSummary)).toMatch(/reset/i);
+  expect(serverDraft.activeId).toBe('rev-1');
+
+  // Second editor session sees the SAME reset default draft from server!
+  const ctx2 = await browser.newContext();
+  const page2 = await ctx2.newPage();
+  await mockAuth(page2);
+  await bindRoutes(page2);
+  await page2.goto('/admin.html');
+  await expect(page2.locator('#saveStatus')).toContainText('rev-2');
+  await expect(page2.locator('[data-field="title"]').first()).toHaveValue(expectedDefaultTitle);
+
+  await ctx1.close();
+  await ctx2.close();
+});

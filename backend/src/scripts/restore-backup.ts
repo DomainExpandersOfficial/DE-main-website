@@ -95,7 +95,7 @@ async function main() {
     return;
   }
 
-  // R6-04: Explicit, complete recovery target validation — ZERO fallback to source credentials!
+  // R6-04 / R7-02: Explicit, complete recovery target + approved pairing profile validation — ZERO fallback!
   const targetValidation = validateRecoveryTargetConfig({
     targetDatabaseUrl: process.env.TARGET_DATABASE_URL ?? null,
     targetSupabaseUrl: process.env.TARGET_SUPABASE_URL ?? null,
@@ -104,6 +104,14 @@ async function main() {
     targetPrivateBucket: process.env.TARGET_SUPABASE_PRIVATE_BUCKET ?? null,
     sourceDatabaseUrl: env.DATABASE_URL,
     sourceSupabaseUrl: env.SUPABASE_URL ?? null,
+    approvedProfile: {
+      dbHost: process.env.RECOVERY_EXPECTED_DB_HOST ?? null,
+      dbName: process.env.RECOVERY_EXPECTED_DB_NAME ?? null,
+      dbTenantRef: process.env.RECOVERY_EXPECTED_DB_TENANT_REF ?? null,
+      supabaseRef: process.env.RECOVERY_EXPECTED_SUPABASE_REF ?? null,
+      publicBucket: process.env.RECOVERY_EXPECTED_PUBLIC_BUCKET ?? null,
+      privateBucket: process.env.RECOVERY_EXPECTED_PRIVATE_BUCKET ?? null,
+    },
     allowInPlace,
   });
 

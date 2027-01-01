@@ -7,6 +7,15 @@ import {
   type SupabaseStorageIdentity,
 } from '../jobs/targetIdentity.js';
 
+export interface ApprovedRecoveryProfile {
+  dbHost: string | null | undefined;
+  dbName: string | null | undefined;
+  dbTenantRef?: string | null | undefined;
+  supabaseRef: string | null | undefined;
+  publicBucket: string | null | undefined;
+  privateBucket: string | null | undefined;
+}
+
 export interface RecoveryTargetPolicyInput {
   targetDatabaseUrl: string | null | undefined;
   targetSupabaseUrl: string | null | undefined;
@@ -15,6 +24,7 @@ export interface RecoveryTargetPolicyInput {
   targetPrivateBucket: string | null | undefined;
   sourceDatabaseUrl?: string | null | undefined;
   sourceSupabaseUrl?: string | null | undefined;
+  approvedProfile?: ApprovedRecoveryProfile | null | undefined;
   allowInPlace: boolean;
 }
 
@@ -35,9 +45,9 @@ export type RecoveryTargetValidationResult =
   | { ok: false; reason: string };
 
 /**
- * R6-04: Enforces explicit, complete, non-fallback recovery target configuration
- * BEFORE creating Prisma clients, media records, or uploading any bytes.
- * Reuses targetIdentity.ts parsers while keeping recovery policy strictly separate from staging.
+ * R6-04 / R7-02: Enforces explicit, complete, non-fallback recovery target configuration
+ * AND validates independent recovery destinations against an approved pairing profile
+ * (RECOVERY_EXPECTED_*) BEFORE creating Prisma clients, media records, or uploading any bytes.
  */
 export function validateRecoveryTargetConfig(
   input: RecoveryTargetPolicyInput
@@ -119,6 +129,64 @@ export function validateRecoveryTargetConfig(
       return {
         ok: false,
         reason: `Mixed target rejected: TARGET_SUPABASE_URL points to the source storage project (${targetStorage.redactedAlias}).`,
+      };
+    }
+
+    // R7-02: Require an independently approved recovery pairing profile (rejects B+C, C+B, swapped buckets, missing profile!)
+    const profile = input.approvedProfile;
+    const expDbHost = (profile?.dbHost ?? '').trim().toLowerCase();
+    const expDbName = (profile?.dbName ?? '').trim().toLowerCase();
+    const expDbTenant = (profile?.dbTenantRef ?? '').trim().toLowerCase() || null;
+    const expSupaRef = (profile?.supabaseRef ?? '').trim().toLowerCase();
+    const expPublic = (profile?.publicBucket ?? '').trim();
+    const expPrivate = (profile?.privateBucket ?? '').trim();
+
+    if (!expDbHost || !expDbName || !expSupaRef || !expPublic || !expPrivate) {
+      return {
+        ok: false,
+        reason:
+          'Independent recovery requires a complete approved recovery profile (RECOVERY_EXPECTED_DB_HOST, RECOVERY_EXPECTED_DB_NAME, RECOVERY_EXPECTED_SUPABASE_REF, RECOVERY_EXPECTED_PUBLIC_BUCKET, RECOVERY_EXPECTED_PRIVATE_BUCKET).',
+      };
+    }
+    if (expPublic === expPrivate) {
+      return {
+        ok: false,
+        reason: 'Approved recovery profile public and private buckets must be distinct.',
+      };
+    }
+    if (targetDatabase.isSharedPooler && !expDbTenant) {
+      return {
+        ok: false,
+        reason:
+          'Shared Supabase pooler recovery target requires explicit RECOVERY_EXPECTED_DB_TENANT_REF to prevent unapproved cross-tenant pairing.',
+      };
+    }
+
+    if (targetDatabase.host !== expDbHost || targetDatabase.database !== expDbName) {
+      return {
+        ok: false,
+        reason: `Unapproved recovery database (${targetDatabase.redactedAlias}) does not match RECOVERY_EXPECTED profile.`,
+      };
+    }
+    if (expDbTenant && targetDatabase.tenantRef !== expDbTenant) {
+      return {
+        ok: false,
+        reason: `Unapproved recovery database tenant (${targetDatabase.redactedAlias}, expected ref=${expDbTenant}).`,
+      };
+    }
+
+    const resolvedStorageRef = targetStorage.projectRef ?? targetStorage.host;
+    if (resolvedStorageRef !== expSupaRef) {
+      return {
+        ok: false,
+        reason: `Unapproved recovery storage project (${targetStorage.redactedAlias}, expected ref=${expSupaRef}).`,
+      };
+    }
+
+    if (targetPublic !== expPublic || targetPrivate !== expPrivate) {
+      return {
+        ok: false,
+        reason: 'Recovery bucket names do not match the approved RECOVERY_EXPECTED profile (check for swapped or wrong buckets).',
       };
     }
   } else {

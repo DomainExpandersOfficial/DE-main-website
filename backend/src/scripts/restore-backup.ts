@@ -6,11 +6,11 @@ import { loadEnv } from '../lib/env.js';
 import {
   createFilesystemBackupStore,
   createSupabaseTargetStorageAdapter,
-  restoreCloudBackupWithoutSource,
   type CloudBackupSnapshot,
 } from '../modules/content/cloudBackup.js';
 import { createPrismaContentStore } from '../modules/content/prismaStore.js';
 import { validateRecoveryTargetConfig } from '../modules/content/recoveryGuard.js';
+import { executeRestoreWithCapturedBase } from '../modules/content/restoreRunner.js';
 
 function readArg(flag: string): string | null {
   const idx = process.argv.indexOf(flag);
@@ -142,61 +142,36 @@ async function main() {
       privateBucket: targetValidation.targetPrivateBucket,
     });
 
-    const restoreReport = await restoreCloudBackupWithoutSource({
+    // R7-03: Capture starting draft revision ID BEFORE any media write and NEVER auto-retry on conflict.
+    const outcome = await executeRestoreWithCapturedBase({
+      runId,
       snapshot,
       backupStore,
+      contentStore,
       targetStorage,
-      createMediaRecord: async (asset) => {
-        const storageKey = `restored/${runId}/${asset.visibility.toLowerCase()}/${crypto.randomUUID()}-${path.basename(asset.storageKey)}`;
-        // R5-03: Create PENDING ONLY — never mark READY before upload + read-back verification!
-        const created = await contentStore.createPendingMedia({
-          visibility: asset.visibility,
-          storageKey,
-          mimeType: asset.mimeType,
-          expectedSizeBytes: asset.sizeBytes,
-          uploadedById: authorId,
-        });
-        return {
-          mediaId: created.id,
-          storageKey: created.storageKey,
-          visibility: created.visibility,
-        };
-      },
-      markMediaReady: async ({ mediaId, sizeBytes, sha256, mimeType }) => {
-        await contentStore.updateMediaStatus({
-          id: mediaId,
-          status: 'READY',
-          actualSizeBytes: sizeBytes,
-          sha256,
-          mimeType,
-        });
-      },
-      markMediaFailed: async ({ mediaId }) => {
-        await contentStore.updateMediaStatus({
-          id: mediaId,
-          status: 'QUARANTINED',
-        });
-      },
+      authorId,
     });
 
-    if (!restoreReport.ok || !restoreReport.content) {
-      console.log(JSON.stringify({ mode: 'apply', ...restoreReport }, null, 2));
+    if (!outcome.ok) {
+      console.log(
+        JSON.stringify(
+          {
+            mode: 'apply',
+            recoveryMode: targetValidation.mode,
+            targetAliases: {
+              database: targetValidation.targetDatabase.redactedAlias,
+              storage: targetValidation.targetStorage.redactedAlias,
+              publicBucket: targetValidation.targetPublicBucket,
+              privateBucket: targetValidation.targetPrivateBucket,
+            },
+            ...outcome,
+          },
+          null,
+          2
+        )
+      );
       process.exitCode = 1;
       return;
-    }
-
-    const working = await contentStore.getWorkingDraft(snapshot.revision.siteKey);
-    const imported = await contentStore.importDraftRevision({
-      siteKey: snapshot.revision.siteKey,
-      content: restoreReport.content,
-      baseRevisionId: working.revision?.id ?? null,
-      authorId,
-      requestId: `restore-${runId}`,
-      changeSummary: `Recovered from backup run ${runId} (rev-${snapshot.revision.revisionNumber})`,
-    });
-
-    if (imported.conflict) {
-      throw new Error(`Working draft changed during restore (currentRevisionId: ${imported.currentRevisionId ?? 'none'}).`);
     }
 
     const reportPath = path.join(rootDir, 'runs', `restore-${runId}.json`);
@@ -212,11 +187,12 @@ async function main() {
       ok: true,
       runId,
       restoredFromRevision: snapshot.revision.revisionNumber,
-      createdDraftRevisionId: imported.revision.id,
-      createdDraftRevisionNumber: imported.revision.revisionNumber,
-      uniqueAssetsRestored: restoreReport.uniqueAssetsRestored,
-      referencesRewritten: restoreReport.referencesRewritten,
-      elapsedMs: restoreReport.elapsedMs,
+      startingDraftRevisionId: outcome.startingDraftRevisionId,
+      createdDraftRevisionId: outcome.createdDraftRevisionId,
+      createdDraftRevisionNumber: outcome.createdDraftRevisionNumber,
+      uniqueAssetsRestored: outcome.uniqueAssetsRestored,
+      referencesRewritten: outcome.referencesRewritten,
+      elapsedMs: outcome.elapsedMs,
       publishedPointerUntouched: true,
     };
     await fs.writeFile(reportPath, JSON.stringify(summary, null, 2), 'utf8');

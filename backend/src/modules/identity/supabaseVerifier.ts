@@ -11,7 +11,6 @@ interface SupabaseUserResponse {
   id?: string;
   email?: string;
   user_metadata?: { full_name?: string; name?: string };
-  factors?: { status?: string }[];
 }
 
 function extractAalFromJwt(token: string): string | null {
@@ -53,15 +52,14 @@ export function createSupabaseAuthVerifier(options: SupabaseVerifierOptions): Ex
         if (!data.id || !data.email) return null;
 
         const aal = extractAalFromJwt(token);
-        const hasVerifiedFactor = Array.isArray(data.factors)
-          ? data.factors.some((f) => f.status === 'verified')
-          : false;
 
         return {
           sub: data.id,
           email: data.email.trim().toLowerCase(),
           displayName: data.user_metadata?.full_name ?? data.user_metadata?.name,
-          mfaVerified: aal === 'aal2' || hasVerifiedFactor,
+          // Strictly require an aal2 session token so MFA-enrolled users must complete
+          // the second-factor challenge on each sign-in (R4-04 MFA hardening).
+          mfaVerified: aal === 'aal2',
         };
       } catch {
         return null;

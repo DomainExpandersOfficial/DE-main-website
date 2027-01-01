@@ -329,6 +329,13 @@ test('1E / ADR-006: Supabase verifier validates active token, extracts aal2 MFA,
   assert.equal(verified.displayName, 'Harsh');
   assert.equal(verified.mfaVerified, true);
 
+  // R4-04 / MFA hardening: an aal1 session MUST NOT pass MFA even if the user has a verified factor enrolled.
+  const aal1Payload = Buffer.from(JSON.stringify({ aal: 'aal1' })).toString('base64url');
+  const aal1Jwt = `hdr.${aal1Payload}.sig`;
+  const aal1Verified = await okVerifier.verifyToken(aal1Jwt);
+  assert.equal(aal1Verified.sub, 'supa-user-1');
+  assert.equal(aal1Verified.mfaVerified, false);
+
   const failVerifier = createSupabaseAuthVerifier({
     supabaseUrl: 'https://demo.supabase.co',
     supabaseAnonKey: 'anon-key-123456',

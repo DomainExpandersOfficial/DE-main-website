@@ -30,13 +30,35 @@
       <h1>Staff Sign-In</h1>
       <p class="admin-gate-desc" id="gateDesc">Sign in with your invited Domain Expanders staff account. Privileged actions require MFA and a verified server session.</p>
 
-      <label class="admin-field" for="gateInput">
-        <span id="gateLabel">Identity Provider Token</span>
-        <div class="password-wrap">
-          <input type="password" id="gateInput" autocomplete="off" placeholder="Paste verified sign-in token" aria-describedby="gateDesc gateError" required />
-          <button type="button" class="password-toggle" id="togglePassBtn" aria-label="Show token" aria-pressed="false">Show</button>
-        </div>
-      </label>
+      <div id="gatePasswordMode">
+        <label class="admin-field" for="gateEmail">
+          <span>Email</span>
+          <input type="email" id="gateEmail" autocomplete="username" placeholder="you@domainexpanders.com" aria-describedby="gateDesc gateError" />
+        </label>
+
+        <label class="admin-field" for="gatePassword" style="margin-top:12px;">
+          <span>Password</span>
+          <div class="password-wrap">
+            <input type="password" id="gatePassword" autocomplete="current-password" placeholder="Enter your password" aria-describedby="gateDesc gateError" />
+            <button type="button" class="password-toggle" id="togglePasswordBtn" aria-label="Show password" aria-pressed="false">Show</button>
+          </div>
+        </label>
+
+        <label class="admin-field" for="gateTotp" id="gateTotpWrap" style="margin-top:12px;" hidden>
+          <span>Authenticator Code (MFA)</span>
+          <input type="text" id="gateTotp" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="6-digit code" aria-describedby="gateDesc gateError" />
+        </label>
+      </div>
+
+      <div id="gateTokenMode" hidden>
+        <label class="admin-field" for="gateInput">
+          <span id="gateLabel">Identity Provider Token</span>
+          <div class="password-wrap">
+            <input type="password" id="gateInput" autocomplete="off" placeholder="Paste verified sign-in token" aria-describedby="gateDesc gateError" />
+            <button type="button" class="password-toggle" id="togglePassBtn" aria-label="Show token" aria-pressed="false">Show</button>
+          </div>
+        </label>
+      </div>
 
       <p class="admin-gate-error" id="gateError" role="alert" aria-live="assertive" hidden></p>
 
@@ -45,8 +67,9 @@
         <a href="index.html" class="btn admin-btn-outline">← Back to Site</a>
       </div>
 
-      <div class="admin-gate-foot">
+      <div class="admin-gate-foot" style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
         <span class="mono-label" id="gateSessionNote">Unauthenticated requests fail closed (HTTP 401).</span>
+        <button type="button" class="btn btn-sm admin-btn-outline" id="toggleAuthModeBtn">Use token instead</button>
       </div>
     </form>
   </div>

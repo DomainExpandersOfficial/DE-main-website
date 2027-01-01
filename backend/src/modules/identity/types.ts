@@ -74,6 +74,7 @@ export interface InvitationRecord {
 
 export interface IdentityStore {
   findUserBySub(sub: string): Promise<AuthUser | null>;
+  findUserByEmail?(email: string): Promise<AuthUser | null>;
   findUserById(id: string): Promise<AuthUser | null>;
   listUsers(): Promise<AuthUser[]>;
   activateInvitedUser(userId: string, sub: string, displayName?: string, mfaVerified?: boolean): Promise<AuthUser>;

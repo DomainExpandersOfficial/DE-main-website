@@ -46,6 +46,11 @@ export function createPrismaIdentityStore(prisma: PrismaClient): IdentityStore {
       return row ? mapUser(row) : null;
     },
 
+    async findUserByEmail(email: string): Promise<AuthUser | null> {
+      const row = await prisma.user.findUnique({ where: { email: email.trim().toLowerCase() }, include: userInclude });
+      return row ? mapUser(row) : null;
+    },
+
     async findUserById(id: string): Promise<AuthUser | null> {
       const row = await prisma.user.findUnique({ where: { id }, include: userInclude });
       return row ? mapUser(row) : null;

@@ -2,7 +2,13 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import type { AppEnv } from '../../lib/env.js';
 import { AppError } from '../../lib/errors.js';
-import { collectUserPermissions, evaluateAccess, type AccessScope, type Permission } from './permissions.js';
+import {
+  collectUserPermissions,
+  evaluateAccess,
+  userRequiresMfa,
+  type AccessScope,
+  type Permission,
+} from './permissions.js';
 import { ROLE_DEFINITIONS, type RoleKey } from './roles.js';
 import { constantTimeEqualHex, generateOpaqueToken, hashToken } from './tokens.js';
 import type { AuthUser, ExternalAuthVerifier, IdentityStore, SessionRecord } from './types.js';
@@ -19,6 +25,16 @@ const STATE_CHANGING_METHODS = new Set(['POST', 'PATCH', 'PUT', 'DELETE']);
 
 const createSessionSchema = z.object({
   idToken: z.string().min(10, 'Identity token is required.'),
+});
+
+const loginSchema = z.object({
+  email: z.string().trim().email('Enter a valid email address.').max(254),
+  password: z.string().min(1, 'Password is required.').max(256),
+  totpCode: z
+    .string()
+    .trim()
+    .regex(/^[0-9]{6}$/, 'Enter the 6-digit authenticator code.')
+    .optional(),
 });
 
 const invitationSchema = z.object({
@@ -41,6 +57,7 @@ export interface IdentityRoutesOptions {
   env: AppEnv;
   store: IdentityStore;
   verifier: ExternalAuthVerifier;
+  fetchImpl?: typeof fetch;
 }
 
 function serializePublicUser(user: AuthUser) {
@@ -161,7 +178,237 @@ export async function registerIdentityRoutes(
   options: IdentityRoutesOptions
 ): Promise<void> {
   const { env, store, verifier } = options;
+  const fetchFn = options.fetchImpl ?? fetch;
   const { requireAuth, requirePermission } = createAuthGuards({ env, store });
+
+  async function issueSessionForIdentity(
+    identity: { sub: string; email: string; displayName?: string; mfaVerified: boolean },
+    request: FastifyRequest,
+    reply: FastifyReply
+  ) {
+    let existing = await store.findUserBySub(identity.sub);
+    if (!existing && store.findUserByEmail) {
+      const byEmail = await store.findUserByEmail(identity.email);
+      // Link by email ONLY when the invited/seeded record is not yet bound to any external auth account.
+      if (byEmail && byEmail.authProviderSub === null) {
+        existing = byEmail;
+      }
+    }
+
+    if (!existing || existing.status === 'SUSPENDED') {
+      await store.recordAuditEvent({
+        actorUserId: existing?.id ?? null,
+        action: 'auth.login',
+        targetType: 'user',
+        targetId: existing?.id ?? null,
+        outcome: 'DENY',
+        requestId: request.id,
+        metadata: { reason: existing ? 'SUSPENDED' : 'NOT_INVITED' },
+      });
+      throw new AppError(
+        existing ? 403 : 401,
+        existing ? 'FORBIDDEN' : 'UNAUTHORIZED',
+        existing
+          ? 'This account has been suspended.'
+          : 'This account is not invited for Domain Expanders access.'
+      );
+    }
+
+    const activeUser =
+      existing.status === 'INVITED' || existing.authProviderSub === null
+        ? await store.activateInvitedUser(existing.id, identity.sub, identity.displayName, identity.mfaVerified)
+        : existing;
+
+    const sessionToken = generateOpaqueToken(32);
+    const csrfToken = generateOpaqueToken(24);
+    const expiresAt = new Date(Date.now() + env.SESSION_TTL_HOURS * 60 * 60 * 1000);
+
+    const session = await store.createSession({
+      userId: activeUser.id,
+      tokenHash: hashToken(sessionToken),
+      csrfTokenHash: hashToken(csrfToken),
+      sessionVersion: activeUser.sessionVersion,
+      expiresAt,
+      userAgent: typeof request.headers['user-agent'] === 'string'
+        ? request.headers['user-agent'].slice(0, 250)
+        : null,
+    });
+
+    await store.recordAuditEvent({
+      actorUserId: activeUser.id,
+      action: 'auth.login',
+      targetType: 'session',
+      targetId: session.id,
+      outcome: 'SUCCESS',
+      requestId: request.id,
+      metadata: { mfaVerified: identity.mfaVerified },
+    });
+
+    reply.setCookie(env.SESSION_COOKIE_NAME, sessionToken, {
+      path: '/',
+      httpOnly: true,
+      sameSite: 'lax',
+      secure: env.COOKIE_SECURE,
+      expires: expiresAt,
+    });
+    reply.setCookie(env.CSRF_COOKIE_NAME, csrfToken, {
+      path: '/',
+      httpOnly: false,
+      sameSite: 'lax',
+      secure: env.COOKIE_SECURE,
+      expires: expiresAt,
+    });
+
+    return reply.code(201).send({
+      user: serializePublicUser(activeUser),
+      expiresAt: expiresAt.toISOString(),
+      csrfToken,
+    });
+  }
+
+  app.post(
+    '/api/v1/auth/login',
+    { schema: { tags: ['identity'], summary: 'Sign in with email and password (plus TOTP MFA for privileged roles)' } },
+    async (request, reply) => {
+      const origin = request.headers.origin;
+      if (origin && !env.allowedOriginsList.includes(origin)) {
+        throw new AppError(403, 'FORBIDDEN', 'Origin is not permitted.');
+      }
+
+      if (!env.SUPABASE_URL || !env.SUPABASE_ANON_KEY) {
+        throw new AppError(503, 'SERVICE_UNAVAILABLE', 'Email/password sign-in is not configured.');
+      }
+
+      const { email, password, totpCode } = loginSchema.parse(request.body);
+      const baseUrl = env.SUPABASE_URL.replace(/\/+$/, '');
+      const anonKey = env.SUPABASE_ANON_KEY;
+
+      let tokenRes: Response;
+      try {
+        tokenRes = await fetchFn(`${baseUrl}/auth/v1/token?grant_type=password`, {
+          method: 'POST',
+          headers: {
+            apikey: anonKey,
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify({ email, password }),
+          signal: AbortSignal.timeout(10_000),
+        });
+      } catch {
+        throw new AppError(503, 'SERVICE_UNAVAILABLE', 'Identity provider is temporarily unavailable.');
+      }
+
+      if (!tokenRes.ok) {
+        await store.recordAuditEvent({
+          action: 'auth.login',
+          targetType: 'session',
+          outcome: 'FAIL',
+          requestId: request.id,
+          metadata: { reason: 'INVALID_PASSWORD_CREDENTIALS' },
+        });
+        throw new AppError(401, 'UNAUTHORIZED', 'Invalid email or password.');
+      }
+
+      const tokenData = (await tokenRes.json()) as { access_token?: string };
+      let accessToken = typeof tokenData.access_token === 'string' ? tokenData.access_token : '';
+      if (!accessToken) {
+        throw new AppError(401, 'UNAUTHORIZED', 'Identity provider returned no access token.');
+      }
+
+      let identity = await verifier.verifyToken(accessToken);
+      if (!identity) {
+        throw new AppError(401, 'UNAUTHORIZED', 'Unable to verify sign-in token.');
+      }
+
+      // Check whether this invited/linked account requires strict aal2 MFA.
+      let matchedUser = await store.findUserBySub(identity.sub);
+      if (!matchedUser && store.findUserByEmail) {
+        const byEmail = await store.findUserByEmail(identity.email);
+        if (byEmail && byEmail.authProviderSub === null) matchedUser = byEmail;
+      }
+
+      if (matchedUser && matchedUser.status !== 'SUSPENDED' && userRequiresMfa(matchedUser) && !identity.mfaVerified) {
+        // Fetch verified TOTP factors for the user using their fresh session token.
+        const userRes = await fetchFn(`${baseUrl}/auth/v1/user`, {
+          method: 'GET',
+          headers: { apikey: anonKey, Authorization: `Bearer ${accessToken}`, Accept: 'application/json' },
+          signal: AbortSignal.timeout(8_000),
+        }).catch(() => null);
+
+        const userBody = userRes?.ok
+          ? ((await userRes.json().catch(() => ({}))) as {
+              factors?: { id?: string; factor_type?: string; status?: string }[];
+            })
+          : {};
+        const totpFactor = Array.isArray(userBody.factors)
+          ? userBody.factors.find((f) => f.status === 'verified' && (!f.factor_type || f.factor_type === 'totp') && typeof f.id === 'string')
+          : undefined;
+
+        if (!totpFactor?.id) {
+          throw new AppError(
+            403,
+            'FORBIDDEN',
+            'This privileged role requires MFA (TOTP). Enroll MFA on your Supabase Auth account first.'
+          );
+        }
+
+        if (!totpCode) {
+          return reply.code(200).send({
+            mfaRequired: true,
+            enrolled: true,
+            message: 'Enter the 6-digit code from your authenticator app to finish signing in.',
+          });
+        }
+
+        const challengeRes = await fetchFn(`${baseUrl}/auth/v1/factors/${encodeURIComponent(totpFactor.id)}/challenge`, {
+          method: 'POST',
+          headers: { apikey: anonKey, Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+          body: '{}',
+          signal: AbortSignal.timeout(8_000),
+        }).catch(() => null);
+
+        if (!challengeRes?.ok) {
+          throw new AppError(401, 'UNAUTHORIZED', 'Unable to start MFA challenge. Please try again.');
+        }
+        const challengeBody = (await challengeRes.json()) as { id?: string };
+        if (!challengeBody.id) {
+          throw new AppError(401, 'UNAUTHORIZED', 'Invalid MFA challenge response.');
+        }
+
+        const verifyRes = await fetchFn(`${baseUrl}/auth/v1/factors/${encodeURIComponent(totpFactor.id)}/verify`, {
+          method: 'POST',
+          headers: { apikey: anonKey, Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ challenge_id: challengeBody.id, code: totpCode }),
+          signal: AbortSignal.timeout(8_000),
+        }).catch(() => null);
+
+        if (!verifyRes?.ok) {
+          await store.recordAuditEvent({
+            actorUserId: matchedUser.id,
+            action: 'auth.mfa_verify',
+            targetType: 'user',
+            targetId: matchedUser.id,
+            outcome: 'FAIL',
+            requestId: request.id,
+          });
+          throw new AppError(401, 'UNAUTHORIZED', 'Invalid 6-digit authenticator code.');
+        }
+
+        const verifiedData = (await verifyRes.json()) as { access_token?: string };
+        if (typeof verifiedData.access_token === 'string' && verifiedData.access_token) {
+          accessToken = verifiedData.access_token;
+        }
+        const upgraded = await verifier.verifyToken(accessToken);
+        if (!upgraded || !upgraded.mfaVerified) {
+          throw new AppError(403, 'FORBIDDEN', 'MFA verification did not upgrade session assurance to AAL2.');
+        }
+        identity = upgraded;
+      }
+
+      return issueSessionForIdentity(identity, request, reply);
+    }
+  );
 
   app.post(
     '/api/v1/auth/session',
@@ -185,75 +432,7 @@ export async function registerIdentityRoutes(
         throw new AppError(401, 'UNAUTHORIZED', 'Invalid or expired sign-in credentials.');
       }
 
-      const existing = await store.findUserBySub(identity.sub);
-      if (!existing || existing.status === 'SUSPENDED') {
-        await store.recordAuditEvent({
-          actorUserId: existing?.id ?? null,
-          action: 'auth.login',
-          targetType: 'user',
-          targetId: existing?.id ?? null,
-          outcome: 'DENY',
-          requestId: request.id,
-          metadata: { reason: existing ? 'SUSPENDED' : 'NOT_INVITED' },
-        });
-        throw new AppError(
-          existing ? 403 : 401,
-          existing ? 'FORBIDDEN' : 'UNAUTHORIZED',
-          existing
-            ? 'This account has been suspended.'
-            : 'This account is not invited for Domain Expanders access.'
-        );
-      }
-
-      const activeUser =
-        existing.status === 'INVITED'
-          ? await store.activateInvitedUser(existing.id, identity.sub, identity.displayName, identity.mfaVerified)
-          : existing;
-
-      const sessionToken = generateOpaqueToken(32);
-      const csrfToken = generateOpaqueToken(24);
-      const expiresAt = new Date(Date.now() + env.SESSION_TTL_HOURS * 60 * 60 * 1000);
-
-      const session = await store.createSession({
-        userId: activeUser.id,
-        tokenHash: hashToken(sessionToken),
-        csrfTokenHash: hashToken(csrfToken),
-        sessionVersion: activeUser.sessionVersion,
-        expiresAt,
-        userAgent: typeof request.headers['user-agent'] === 'string'
-          ? request.headers['user-agent'].slice(0, 250)
-          : null,
-      });
-
-      await store.recordAuditEvent({
-        actorUserId: activeUser.id,
-        action: 'auth.login',
-        targetType: 'session',
-        targetId: session.id,
-        outcome: 'SUCCESS',
-        requestId: request.id,
-      });
-
-      reply.setCookie(env.SESSION_COOKIE_NAME, sessionToken, {
-        path: '/',
-        httpOnly: true,
-        sameSite: 'lax',
-        secure: env.COOKIE_SECURE,
-        expires: expiresAt,
-      });
-      reply.setCookie(env.CSRF_COOKIE_NAME, csrfToken, {
-        path: '/',
-        httpOnly: false,
-        sameSite: 'lax',
-        secure: env.COOKIE_SECURE,
-        expires: expiresAt,
-      });
-
-      return reply.code(201).send({
-        user: serializePublicUser(activeUser),
-        expiresAt: expiresAt.toISOString(),
-        csrfToken,
-      });
+      return issueSessionForIdentity(identity, request, reply);
     }
   );
 

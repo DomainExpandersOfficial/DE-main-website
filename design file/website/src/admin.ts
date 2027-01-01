@@ -688,7 +688,10 @@ function showGatePreservingEdits(message: string): void {
   const app = document.getElementById('adminApp');
   const desc = document.getElementById('gateDesc');
   const err = document.getElementById('gateError');
+  const emailInput = document.getElementById('gateEmail') as HTMLInputElement | null;
   const input = document.getElementById('gateInput') as HTMLInputElement | null;
+  const totpWrap = document.getElementById('gateTotpWrap');
+  const totpInput = document.getElementById('gateTotp') as HTMLInputElement | null;
   if (!gate || !app) return;
 
   currentStaff = null;
@@ -705,17 +708,28 @@ function showGatePreservingEdits(message: string): void {
     err.hidden = true;
     err.textContent = '';
   }
-  input?.focus();
+  if (totpWrap) totpWrap.hidden = true;
+  if (totpInput) totpInput.value = '';
+  (emailInput?.offsetParent !== null ? emailInput : input)?.focus();
 }
 
 function initGate(onUnlock: (user: StaffProfile) => void): void {
   const gate = document.getElementById('adminGate');
   const app = document.getElementById('adminApp');
   const form = document.getElementById('adminGateForm');
+  const passwordMode = document.getElementById('gatePasswordMode');
+  const tokenMode = document.getElementById('gateTokenMode');
+  const toggleModeBtn = document.getElementById('toggleAuthModeBtn') as HTMLButtonElement | null;
+  const emailInput = document.getElementById('gateEmail') as HTMLInputElement | null;
+  const passwordInput = document.getElementById('gatePassword') as HTMLInputElement | null;
+  const totpWrap = document.getElementById('gateTotpWrap');
+  const totpInput = document.getElementById('gateTotp') as HTMLInputElement | null;
   const input = document.getElementById('gateInput') as HTMLInputElement | null;
   const submit = document.getElementById('gateSubmit') as HTMLButtonElement | null;
   const err = document.getElementById('gateError');
   if (!gate || !app || !form || !input || !submit || !err) return;
+
+  let usingTokenMode = false;
 
   const showApp = (user: StaffProfile) => {
     currentStaff = user;
@@ -728,6 +742,31 @@ function initGate(onUnlock: (user: StaffProfile) => void): void {
   setUnauthorizedHandler(() => {
     if (!currentStaff) return;
     showGatePreservingEdits('Your session expired or was revoked.');
+  });
+
+  // Switch between Email/Password (+MFA) and raw Identity Provider Token fallback.
+  toggleModeBtn?.addEventListener('click', () => {
+    usingTokenMode = !usingTokenMode;
+    if (passwordMode) passwordMode.hidden = usingTokenMode;
+    if (tokenMode) tokenMode.hidden = !usingTokenMode;
+    toggleModeBtn.textContent = usingTokenMode ? 'Use email & password' : 'Use token instead';
+    err.hidden = true;
+    err.textContent = '';
+    if (totpWrap) totpWrap.hidden = true;
+    if (totpInput) totpInput.value = '';
+    (usingTokenMode ? input : emailInput)?.focus();
+  });
+
+  // Show / Hide password toggle (accessible)
+  const togglePasswordBtn = document.getElementById('togglePasswordBtn');
+  togglePasswordBtn?.addEventListener('click', () => {
+    if (!passwordInput) return;
+    const isHidden = passwordInput.type === 'password';
+    passwordInput.type = isHidden ? 'text' : 'password';
+    togglePasswordBtn.textContent = isHidden ? 'Hide' : 'Show';
+    togglePasswordBtn.setAttribute('aria-pressed', String(isHidden));
+    togglePasswordBtn.setAttribute('aria-label', isHidden ? 'Hide password' : 'Show password');
+    passwordInput.focus();
   });
 
   // Show / Hide sign-in token toggle (accessible)
@@ -755,29 +794,86 @@ function initGate(onUnlock: (user: StaffProfile) => void): void {
 
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
-    const idToken = input.value.trim();
     err.hidden = true;
+    emailInput?.removeAttribute('aria-invalid');
+    passwordInput?.removeAttribute('aria-invalid');
+    totpInput?.removeAttribute('aria-invalid');
     input.removeAttribute('aria-invalid');
-
-    if (idToken.length < 10) {
-      err.textContent = 'Please enter a valid sign-in token.';
-      err.hidden = false;
-      input.setAttribute('aria-invalid', 'true');
-      input.focus();
-      return;
-    }
 
     submit.disabled = true;
     const prevLabel = submit.textContent;
     submit.textContent = 'Signing in…';
 
     try {
-      const res = await apiRequest<MeResponse>('/auth/session', {
+      if (usingTokenMode) {
+        const idToken = input.value.trim();
+        if (idToken.length < 10) {
+          err.textContent = 'Please enter a valid sign-in token.';
+          err.hidden = false;
+          input.setAttribute('aria-invalid', 'true');
+          input.focus();
+          return;
+        }
+        const res = await apiRequest<MeResponse>('/auth/session', {
+          method: 'POST',
+          body: { idToken },
+        });
+        input.value = '';
+        showApp(res.user);
+        if (dirty) showToast('Signed back in — unsaved edits preserved.');
+        return;
+      }
+
+      const email = (emailInput?.value ?? '').trim();
+      const password = passwordInput?.value ?? '';
+      const totpCode = (totpInput?.value ?? '').trim();
+
+      if (!email || !email.includes('@')) {
+        err.textContent = 'Please enter a valid staff email address.';
+        err.hidden = false;
+        emailInput?.setAttribute('aria-invalid', 'true');
+        emailInput?.focus();
+        return;
+      }
+      if (!password) {
+        err.textContent = 'Please enter your password.';
+        err.hidden = false;
+        passwordInput?.setAttribute('aria-invalid', 'true');
+        passwordInput?.focus();
+        return;
+      }
+
+      const payload: { email: string; password: string; totpCode?: string } = { email, password };
+      if (totpCode) {
+        if (!/^[0-9]{6}$/.test(totpCode)) {
+          err.textContent = 'Enter the 6-digit code from your authenticator app.';
+          err.hidden = false;
+          totpInput?.setAttribute('aria-invalid', 'true');
+          totpInput?.focus();
+          return;
+        }
+        payload.totpCode = totpCode;
+      }
+
+      const res = await apiRequest<
+        MeResponse | { mfaRequired: true; enrolled: boolean; message?: string }
+      >('/auth/login', {
         method: 'POST',
-        body: { idToken },
+        body: payload,
       });
-      input.value = '';
-      showApp(res.user);
+
+      if ('mfaRequired' in res && res.mfaRequired) {
+        if (totpWrap) totpWrap.hidden = false;
+        err.textContent = res.message || 'Enter the 6-digit code from your authenticator app.';
+        err.hidden = false;
+        totpInput?.focus();
+        return;
+      }
+
+      if (passwordInput) passwordInput.value = '';
+      if (totpInput) totpInput.value = '';
+      if (totpWrap) totpWrap.hidden = true;
+      showApp((res as MeResponse).user);
       if (dirty) {
         showToast('Signed back in — unsaved edits preserved.');
       }
@@ -788,8 +884,16 @@ function initGate(onUnlock: (user: StaffProfile) => void): void {
           : 'Unable to sign in right now. Please try again.';
       err.textContent = msg;
       err.hidden = false;
-      input.setAttribute('aria-invalid', 'true');
-      input.select();
+      if (usingTokenMode) {
+        input.setAttribute('aria-invalid', 'true');
+        input.select();
+      } else if (totpWrap && !totpWrap.hidden) {
+        totpInput?.setAttribute('aria-invalid', 'true');
+        totpInput?.select();
+      } else {
+        passwordInput?.setAttribute('aria-invalid', 'true');
+        passwordInput?.focus();
+      }
     } finally {
       submit.disabled = false;
       submit.textContent = prevLabel;

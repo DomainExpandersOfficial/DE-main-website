@@ -350,3 +350,123 @@ test('1E / ADR-006: Supabase verifier validates active token, extracts aal2 MFA,
   });
   assert.equal(await errVerifier.verifyToken('any.token.here'), null);
 });
+
+test('POST /api/v1/auth/login: password auth, sales login without MFA, owner AAL1 -> mfaRequired -> TOTP AAL2 upgrade', async () => {
+  const users = [
+    {
+      id: 'u-sales',
+      authProviderSub: null,
+      email: 'sales@de.test',
+      displayName: 'Sales User',
+      status: 'ACTIVE',
+      mfaEnabled: false,
+      sessionVersion: 1,
+      roles: ['sales'],
+      orgIds: [],
+      assignedProjectIds: [],
+    },
+    {
+      id: 'u-owner',
+      authProviderSub: 'sub-owner',
+      email: 'owner@de.test',
+      displayName: 'Owner User',
+      status: 'ACTIVE',
+      mfaEnabled: true,
+      sessionVersion: 1,
+      roles: ['owner'],
+      orgIds: [],
+      assignedProjectIds: [],
+    },
+  ];
+  const store = createMemoryStore(users);
+  store.findUserByEmail = async (email) => users.find((u) => u.email === email) ?? null;
+
+  const env = {
+    ...makeEnv(),
+    SUPABASE_URL: 'https://demo.supabase.co',
+    SUPABASE_ANON_KEY: 'anon-key-123456',
+  };
+
+  const verifier = {
+    async verifyToken(tok) {
+      if (tok === 'tok-sales-aal1') {
+        return { sub: 'sub-sales', email: 'sales@de.test', mfaVerified: false };
+      }
+      if (tok === 'tok-owner-aal1') {
+        return { sub: 'sub-owner', email: 'owner@de.test', mfaVerified: false };
+      }
+      if (tok === 'tok-owner-aal2') {
+        return { sub: 'sub-owner', email: 'owner@de.test', mfaVerified: true };
+      }
+      return null;
+    },
+  };
+
+  const authFetchImpl = async (url, init) => {
+    const u = String(url);
+    if (u.includes('/token?grant_type=password')) {
+      const body = JSON.parse(String(init.body));
+      if (body.password !== 'correct-pass') return new Response('{}', { status: 400 });
+      if (body.email === 'sales@de.test') return new Response(JSON.stringify({ access_token: 'tok-sales-aal1' }), { status: 200 });
+      if (body.email === 'owner@de.test') return new Response(JSON.stringify({ access_token: 'tok-owner-aal1' }), { status: 200 });
+      return new Response('{}', { status: 400 });
+    }
+    if (u.endsWith('/auth/v1/user')) {
+      return new Response(JSON.stringify({ factors: [{ id: 'fac-1', factor_type: 'totp', status: 'verified' }] }), { status: 200 });
+    }
+    if (u.includes('/factors/fac-1/challenge')) {
+      return new Response(JSON.stringify({ id: 'chal-1' }), { status: 200 });
+    }
+    if (u.includes('/factors/fac-1/verify')) {
+      const body = JSON.parse(String(init.body));
+      if (body.code === '123456') {
+        return new Response(JSON.stringify({ access_token: 'tok-owner-aal2' }), { status: 200 });
+      }
+      return new Response('{}', { status: 400 });
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  const app = await buildApp({ env, readinessCheck: async () => {}, identityStore: store, authVerifier: verifier, authFetchImpl });
+  try {
+    // 1. Wrong password -> 401
+    const bad = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/login',
+      payload: { email: 'sales@de.test', password: 'wrong' },
+    });
+    assert.equal(bad.statusCode, 401);
+
+    // 2. Valid sales login links unlinked email user & sets HTTP-only cookie
+    const salesOk = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/login',
+      payload: { email: 'sales@de.test', password: 'correct-pass' },
+    });
+    assert.equal(salesOk.statusCode, 201);
+    assert.equal(salesOk.json().user.id, 'u-sales');
+    assert.ok(parseCookies(salesOk).de_session);
+
+    // 3. Privileged owner at AAL1 without TOTP code -> 200 mfaRequired with NO cookie
+    const mfaPrompt = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/login',
+      payload: { email: 'owner@de.test', password: 'correct-pass' },
+    });
+    assert.equal(mfaPrompt.statusCode, 200);
+    assert.equal(mfaPrompt.json().mfaRequired, true);
+    assert.equal(parseCookies(mfaPrompt).de_session, undefined);
+
+    // 4. Owner with valid TOTP upgrades to AAL2 and receives HTTP-only cookie
+    const ownerOk = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/login',
+      payload: { email: 'owner@de.test', password: 'correct-pass', totpCode: '123456' },
+    });
+    assert.equal(ownerOk.statusCode, 201);
+    assert.equal(ownerOk.json().user.id, 'u-owner');
+    assert.ok(parseCookies(ownerOk).de_session);
+  } finally {
+    await app.close();
+  }
+});

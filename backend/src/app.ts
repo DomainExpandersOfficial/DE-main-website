@@ -29,6 +29,7 @@ export interface BuildAppOptions {
   readinessCheck?: ReadinessCheck;
   identityStore?: IdentityStore;
   authVerifier?: ExternalAuthVerifier;
+  authFetchImpl?: typeof fetch;
   contentStore?: ContentStore;
   storageAdapter?: MediaStorageAdapter;
   leadsStore?: LeadsStore;
@@ -144,7 +145,12 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   app.get('/api/v1/openapi.json', { schema: { hide: true } }, async () => app.swagger());
 
   await registerHealthRoutes(app, { readinessCheck });
-  await registerIdentityRoutes(app, { env, store: identityStore, verifier: authVerifier });
+  await registerIdentityRoutes(app, {
+    env,
+    store: identityStore,
+    verifier: authVerifier,
+    fetchImpl: options.authFetchImpl,
+  });
   await registerContentRoutes(app, {
     env,
     identityStore,

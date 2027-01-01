@@ -683,6 +683,12 @@ function renderStaffBadge(user: StaffProfile | null): void {
 /**
  * Re-displays the sign-in gate on session expiry WITHOUT clearing in-memory CMS edits (Phase 1G).
  */
+let activeMfaGateReset: ((opts?: { clearSetupGuidance?: boolean }) => void) | null = null;
+
+function normalizeGateEmail(raw: string): string {
+  return raw.trim().toLowerCase();
+}
+
 function showGatePreservingEdits(message: string): void {
   const gate = document.getElementById('adminGate');
   const app = document.getElementById('adminApp');
@@ -690,8 +696,6 @@ function showGatePreservingEdits(message: string): void {
   const err = document.getElementById('gateError');
   const emailInput = document.getElementById('gateEmail') as HTMLInputElement | null;
   const input = document.getElementById('gateInput') as HTMLInputElement | null;
-  const totpWrap = document.getElementById('gateTotpWrap');
-  const totpInput = document.getElementById('gateTotp') as HTMLInputElement | null;
   if (!gate || !app) return;
 
   currentStaff = null;
@@ -699,6 +703,9 @@ function showGatePreservingEdits(message: string): void {
   app.hidden = true;
   gate.hidden = false;
 
+  if (activeMfaGateReset) {
+    activeMfaGateReset({ clearSetupGuidance: true });
+  }
   if (desc) {
     desc.textContent = dirty
       ? `${message} Your unsaved edits are preserved in memory — sign in again to continue.`
@@ -708,8 +715,6 @@ function showGatePreservingEdits(message: string): void {
     err.hidden = true;
     err.textContent = '';
   }
-  if (totpWrap) totpWrap.hidden = true;
-  if (totpInput) totpInput.value = '';
   (emailInput?.offsetParent !== null ? emailInput : input)?.focus();
 }
 
@@ -735,6 +740,81 @@ function initGate(onUnlock: (user: StaffProfile) => void): void {
 
   let usingTokenMode = false;
   let pendingMfaFactorId: string | null = null;
+  let pendingMfaEmail: string | null = null;
+  let challengeMfaEmail: string | null = null;
+  let activeEnrollEmail: string | null = null;
+  let enrollRequestSeq = 0;
+  let enrollAbortController: AbortController | null = null;
+  let isSubmitting = false;
+  let setupGuidanceVisible = false;
+
+  const syncGateControls = () => {
+    const enrollInFlight = enrollAbortController !== null;
+    if (submit) {
+      submit.disabled = isSubmitting;
+      if (isSubmitting) {
+        submit.textContent = pendingMfaFactorId && !usingTokenMode ? 'Verifying…' : 'Signing in…';
+      } else {
+        submit.textContent = pendingMfaFactorId && !usingTokenMode ? 'Verify MFA & Sign In' : 'Sign In';
+      }
+    }
+    if (setupMfaBtn) {
+      setupMfaBtn.hidden = usingTokenMode;
+      setupMfaBtn.disabled = enrollInFlight || isSubmitting;
+      setupMfaBtn.textContent = enrollInFlight ? 'Starting…' : 'Set up MFA';
+    }
+    if (emailInput) {
+      emailInput.disabled = isSubmitting && Boolean(pendingMfaFactorId) && !usingTokenMode;
+    }
+    if (toggleModeBtn) {
+      toggleModeBtn.disabled = isSubmitting && Boolean(pendingMfaFactorId) && !usingTokenMode;
+    }
+  };
+
+  // R9-01: Single centralized reset helper for account-specific MFA setup & challenge UI.
+  // Never touches server-side factors, email input value, focus, unrelated errors, or unsaved CMS edits.
+  const resetMfaSetup = (opts: { clearSetupGuidance?: boolean } = {}) => {
+    const clearSetupGuidance = opts.clearSetupGuidance ?? true;
+    enrollRequestSeq += 1;
+    if (enrollAbortController) {
+      enrollAbortController.abort();
+      enrollAbortController = null;
+    }
+    activeEnrollEmail = null;
+    pendingMfaFactorId = null;
+    pendingMfaEmail = null;
+    challengeMfaEmail = null;
+    if (totpWrap) totpWrap.hidden = true;
+    if (totpInput) {
+      totpInput.value = '';
+      totpInput.removeAttribute('aria-invalid');
+    }
+    if (mfaSetupWrap) mfaSetupWrap.hidden = true;
+    if (mfaQr) mfaQr.removeAttribute('src');
+    if (mfaSecret) mfaSecret.textContent = '';
+    if (clearSetupGuidance && setupGuidanceVisible) {
+      err.hidden = true;
+      err.textContent = '';
+      setupGuidanceVisible = false;
+    }
+    syncGateControls();
+  };
+  activeMfaGateReset = resetMfaSetup;
+
+  const handleAccountChanged = () => {
+    const currentEmail = normalizeGateEmail(emailInput?.value ?? '');
+    const trackedOwner = pendingMfaEmail ?? activeEnrollEmail ?? challengeMfaEmail;
+    if (trackedOwner !== null && currentEmail !== trackedOwner) {
+      resetMfaSetup({ clearSetupGuidance: true });
+      return;
+    }
+    if (currentEmail.length === 0 && (pendingMfaFactorId || activeEnrollEmail || (totpWrap && !totpWrap.hidden))) {
+      resetMfaSetup({ clearSetupGuidance: true });
+    }
+  };
+
+  emailInput?.addEventListener('input', handleAccountChanged);
+  emailInput?.addEventListener('change', handleAccountChanged);
 
   const showApp = (user: StaffProfile) => {
     currentStaff = user;
@@ -757,36 +837,48 @@ function initGate(onUnlock: (user: StaffProfile) => void): void {
     toggleModeBtn.textContent = usingTokenMode ? 'Use email & password' : 'Use token instead';
     err.hidden = true;
     err.textContent = '';
-    if (totpWrap) totpWrap.hidden = true;
-    if (totpInput) totpInput.value = '';
-    if (mfaSetupWrap) mfaSetupWrap.hidden = true;
-    if (setupMfaBtn) setupMfaBtn.hidden = usingTokenMode;
-    pendingMfaFactorId = null;
-    submit.textContent = 'Sign In';
+    setupGuidanceVisible = false;
+    resetMfaSetup({ clearSetupGuidance: false });
     (usingTokenMode ? input : emailInput)?.focus();
   });
 
   // Start real Supabase TOTP MFA enrollment (user enters password directly in browser).
   setupMfaBtn?.addEventListener('click', async () => {
-    err.hidden = true;
-    const email = (emailInput?.value ?? '').trim();
+    if (usingTokenMode || enrollAbortController || isSubmitting) return;
+    const rawEmail = (emailInput?.value ?? '').trim();
+    const reqEmail = normalizeGateEmail(rawEmail);
     const password = passwordInput?.value ?? '';
-    if (!email || !email.includes('@')) {
+    if (!rawEmail || !rawEmail.includes('@')) {
+      setupGuidanceVisible = false;
       err.textContent = 'Enter your email first to set up MFA.';
       err.hidden = false;
       emailInput?.focus();
       return;
     }
     if (!password) {
+      setupGuidanceVisible = false;
       err.textContent = 'Enter your password first to set up MFA.';
       err.hidden = false;
       passwordInput?.focus();
       return;
     }
 
-    setupMfaBtn.disabled = true;
-    const prevText = setupMfaBtn.textContent;
-    setupMfaBtn.textContent = 'Starting…';
+    resetMfaSetup({ clearSetupGuidance: false });
+    err.hidden = true;
+    err.textContent = '';
+    setupGuidanceVisible = false;
+
+    const reqSeq = ++enrollRequestSeq;
+    const controller = new AbortController();
+    enrollAbortController = controller;
+    activeEnrollEmail = reqEmail;
+    syncGateControls();
+
+    const isStillCurrent = () =>
+      reqSeq === enrollRequestSeq &&
+      !usingTokenMode &&
+      normalizeGateEmail(emailInput?.value ?? '') === reqEmail;
+
     try {
       const enrolled = await apiRequest<{
         factorId: string;
@@ -795,9 +887,13 @@ function initGate(onUnlock: (user: StaffProfile) => void): void {
         uri: string;
       }>('/auth/mfa/enroll', {
         method: 'POST',
-        body: { email, password },
+        body: { email: rawEmail, password },
+        signal: controller.signal,
       });
+      if (!isStillCurrent()) return;
+
       pendingMfaFactorId = enrolled.factorId;
+      pendingMfaEmail = reqEmail;
       if (mfaQr) {
         mfaQr.src = enrolled.qrCode.startsWith('data:image/')
           ? enrolled.qrCode
@@ -806,17 +902,24 @@ function initGate(onUnlock: (user: StaffProfile) => void): void {
       if (mfaSecret) mfaSecret.textContent = enrolled.secret;
       if (mfaSetupWrap) mfaSetupWrap.hidden = false;
       if (totpWrap) totpWrap.hidden = false;
-      submit.textContent = 'Verify MFA & Sign In';
       err.textContent = 'Scan the QR code in Google Authenticator / Authy, then enter the 6-digit code.';
       err.hidden = false;
+      setupGuidanceVisible = true;
+      syncGateControls();
       totpInput?.focus();
     } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') return;
+      if (!isStillCurrent()) return;
+      setupGuidanceVisible = false;
       err.textContent =
         error instanceof ApiError ? error.message : 'Unable to start MFA setup.';
       err.hidden = false;
     } finally {
-      setupMfaBtn.disabled = false;
-      setupMfaBtn.textContent = prevText ?? 'Set up MFA';
+      if (reqSeq === enrollRequestSeq) {
+        enrollAbortController = null;
+        activeEnrollEmail = null;
+        syncGateControls();
+      }
     }
   });
 
@@ -857,15 +960,16 @@ function initGate(onUnlock: (user: StaffProfile) => void): void {
 
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
+    if (isSubmitting) return;
     err.hidden = true;
+    setupGuidanceVisible = false;
     emailInput?.removeAttribute('aria-invalid');
     passwordInput?.removeAttribute('aria-invalid');
     totpInput?.removeAttribute('aria-invalid');
     input.removeAttribute('aria-invalid');
 
-    submit.disabled = true;
-    const prevLabel = submit.textContent;
-    submit.textContent = 'Signing in…';
+    isSubmitting = true;
+    syncGateControls();
 
     try {
       if (usingTokenMode) {
@@ -882,12 +986,14 @@ function initGate(onUnlock: (user: StaffProfile) => void): void {
           body: { idToken },
         });
         input.value = '';
+        resetMfaSetup({ clearSetupGuidance: true });
         showApp(res.user);
         if (dirty) showToast('Signed back in — unsaved edits preserved.');
         return;
       }
 
       const email = (emailInput?.value ?? '').trim();
+      const normalizedEmail = normalizeGateEmail(email);
       const password = passwordInput?.value ?? '';
       const totpCode = (totpInput?.value ?? '').trim();
 
@@ -907,6 +1013,13 @@ function initGate(onUnlock: (user: StaffProfile) => void): void {
       }
 
       if (pendingMfaFactorId) {
+        if (pendingMfaEmail !== normalizedEmail) {
+          resetMfaSetup({ clearSetupGuidance: false });
+          err.textContent = 'Account changed. Sign in or start MFA setup again for this email.';
+          err.hidden = false;
+          emailInput?.focus();
+          return;
+        }
         if (!/^[0-9]{6}$/.test(totpCode)) {
           err.textContent = 'Enter the 6-digit code from your authenticator app to finish MFA setup.';
           err.hidden = false;
@@ -918,12 +1031,8 @@ function initGate(onUnlock: (user: StaffProfile) => void): void {
           method: 'POST',
           body: { email, password, factorId: pendingMfaFactorId, totpCode },
         });
-        pendingMfaFactorId = null;
-        if (mfaSetupWrap) mfaSetupWrap.hidden = true;
+        resetMfaSetup({ clearSetupGuidance: true });
         if (passwordInput) passwordInput.value = '';
-        if (totpInput) totpInput.value = '';
-        if (totpWrap) totpWrap.hidden = true;
-        submit.textContent = 'Sign In';
         showApp(verified.user);
         showToast('Authenticator MFA enabled and verified (AAL2).');
         return;
@@ -949,16 +1058,19 @@ function initGate(onUnlock: (user: StaffProfile) => void): void {
       });
 
       if ('mfaRequired' in res && res.mfaRequired) {
+        // Existing enrolled authenticator challenge: code prompt only (never QR setup panel).
+        challengeMfaEmail = normalizedEmail;
+        if (mfaSetupWrap) mfaSetupWrap.hidden = true;
         if (totpWrap) totpWrap.hidden = false;
         err.textContent = res.message || 'Enter the 6-digit code from your authenticator app.';
         err.hidden = false;
+        setupGuidanceVisible = true;
         totpInput?.focus();
         return;
       }
 
+      resetMfaSetup({ clearSetupGuidance: true });
       if (passwordInput) passwordInput.value = '';
-      if (totpInput) totpInput.value = '';
-      if (totpWrap) totpWrap.hidden = true;
       showApp((res as MeResponse).user);
       if (dirty) {
         showToast('Signed back in — unsaved edits preserved.');
@@ -970,6 +1082,7 @@ function initGate(onUnlock: (user: StaffProfile) => void): void {
           : 'Unable to sign in right now. Please try again.';
       err.textContent = msg;
       err.hidden = false;
+      setupGuidanceVisible = false;
       if (usingTokenMode) {
         input.setAttribute('aria-invalid', 'true');
         input.select();
@@ -981,8 +1094,8 @@ function initGate(onUnlock: (user: StaffProfile) => void): void {
         passwordInput?.focus();
       }
     } finally {
-      submit.disabled = false;
-      submit.textContent = prevLabel;
+      isSubmitting = false;
+      syncGateControls();
     }
   });
 }

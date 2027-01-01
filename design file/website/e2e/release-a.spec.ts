@@ -94,19 +94,17 @@ function makeArchiveCounts(content: ReturnType<typeof makeSiteContent>, photosEx
 function wrapAdminSite(
   revisionId: string,
   revisionNumber: number,
-  activeRevisionId: string,
+  activeRevisionId: string | null,
   content: ReturnType<typeof makeSiteContent> | Record<string, unknown>
 ) {
   return {
-    pointer: {
-      activeRevisionId,
-      workingRevisionId: revisionId,
-      updatedAt: '2027-01-01T00:00:00.000Z',
-    },
+    siteKey: 'default',
+    activeRevisionId,
+    draftRevisionId: revisionId,
     revision: {
       id: revisionId,
       revisionNumber,
-      status: revisionId === activeRevisionId ? 'PUBLISHED' : 'DRAFT',
+      status: activeRevisionId !== null && revisionId === activeRevisionId ? 'PUBLISHED' : 'DRAFT',
       parentRevisionId: null,
       changeSummary: null,
       updatedAt: '2027-01-01T00:00:00.000Z',
@@ -735,4 +733,81 @@ test('R4-02 / T02: reset saves a recoverable draft revision, keeps published sit
 
   await ctx1.close();
   await ctx2.close();
+});
+
+test('R5-01: reset blocks Publish on mismatched title (same count) and on null -> non-null activeRevisionId change', async ({ page }) => {
+  await mockAuth(page);
+
+  let mode: 'mismatched_title' | 'null_pointer_changed' = 'mismatched_title';
+  let serverDraft = {
+    id: 'rev-1',
+    num: 1,
+    activeId: 'rev-1' as string | null,
+    content: makeSiteContent({
+      services: [{ ...(makeSiteContent().services as Array<Record<string, unknown>>)[0], title: 'MARKETING SYSTEMS' }],
+    }),
+  };
+  let publishCalled = 0;
+
+  await page.route('**/api/v1/admin/site', async (route) => {
+    await route.fulfill({
+      json: wrapAdminSite(serverDraft.id, serverDraft.num, serverDraft.activeId, serverDraft.content),
+    });
+  });
+  await page.route('**/api/v1/admin/revisions/*/publish', async (route) => {
+    publishCalled += 1;
+    await route.fulfill({ status: 200, json: { ok: true } });
+  });
+  await page.route('**/api/v1/admin/revisions/import', async (route) => {
+    const body = route.request().postDataJSON() as { content: ReturnType<typeof makeSiteContent> };
+    if (mode === 'mismatched_title') {
+      const services = structuredClone(body.content.services as Array<Record<string, unknown>>);
+      services[0].title = 'Mismatched title';
+      serverDraft = {
+        id: 'rev-3',
+        num: 3,
+        activeId: 'rev-1',
+        content: { ...body.content, services },
+      };
+      await route.fulfill({ status: 201, json: { revisionId: 'rev-3', revisionNumber: 3, status: 'DRAFT' } });
+      return;
+    }
+    // null_pointer_changed: content matches, but activeRevisionId jumped from null -> rev-unexpected!
+    serverDraft = {
+      id: 'rev-4',
+      num: 4,
+      activeId: 'rev-unexpected',
+      content: body.content,
+    };
+    await route.fulfill({ status: 201, json: { revisionId: 'rev-4', revisionNumber: 4, status: 'DRAFT' } });
+  });
+
+  // Case 1: Same item count, mismatched field value ("Mismatched title")
+  await page.goto('/admin.html');
+  await expect(page.locator('#saveStatus')).toContainText('rev-1');
+  await page.locator('#resetBtn').click();
+  await page.locator('#confirmResetDraftBtn').click();
+  await expect(page.locator('#adminSyncBanner')).toContainText(/Unverified reset/i);
+  await expect(page.locator('#saveStatus')).not.toContainText('Draft reset');
+  await expect(page.locator('#publishDraftBtn')).toBeDisabled();
+  expect(publishCalled).toBe(0);
+
+  // Case 2: Initially null published pointer becomes non-null
+  mode = 'null_pointer_changed';
+  serverDraft = {
+    id: 'rev-2',
+    num: 2,
+    activeId: null,
+    content: makeSiteContent({
+      services: [{ ...(makeSiteContent().services as Array<Record<string, unknown>>)[0], title: 'Before Reset' }],
+    }),
+  };
+  await page.goto('/admin.html');
+  await expect(page.locator('#saveStatus')).toContainText('rev-2');
+  await page.locator('#resetBtn').click();
+  await page.locator('#confirmResetDraftBtn').click();
+  await expect(page.locator('#adminSyncBanner')).toContainText(/Unverified reset/i);
+  await expect(page.locator('#saveStatus')).not.toContainText('Draft reset');
+  await expect(page.locator('#publishDraftBtn')).toBeDisabled();
+  expect(publishCalled).toBe(0);
 });

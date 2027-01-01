@@ -1032,3 +1032,119 @@ export function diffImportPreviewSnapshot(
     changedTabs,
   };
 }
+
+// Documented server-generated metadata excluded when comparing reset draft content (R5-01).
+const SERVER_GENERATED_META_KEYS = new Set(['createdAt', 'updatedAt']);
+
+function normalizeForResetCompare(value: unknown): unknown {
+  if (typeof value === 'string') {
+    return value.trim();
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => normalizeForResetCompare(item));
+  }
+  if (value && typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    const normalized: Record<string, unknown> = {};
+    for (const key of Object.keys(record).sort()) {
+      if (SERVER_GENERATED_META_KEYS.has(key)) continue;
+      if (record[key] === undefined) continue;
+      normalized[key] = normalizeForResetCompare(record[key]);
+    }
+    return normalized;
+  }
+  return value;
+}
+
+export interface ResetDraftVerificationResult {
+  ok: boolean;
+  reasons: string[];
+}
+
+/**
+ * R5-01: Strictly verifies that a persisted server reset draft matches the submitted defaults:
+ * - exact revision ID match
+ * - exact published pointer match (including when initially null!)
+ * - exact ordered IDs with zero duplicates across all 7 collections
+ * - normalized deep equality across all editable fields and media references
+ *   (excluding only documented server-generated metadata: createdAt, updatedAt).
+ */
+export function compareResetDraftVerification(input: {
+  expectedRevisionId: string;
+  actualRevisionId: string | null;
+  expectedActiveRevisionId: string | null;
+  actualActiveRevisionId: string | null;
+  expectedContent: CmsState;
+  actualContent: CmsState | null;
+}): ResetDraftVerificationResult {
+  const reasons: string[] = [];
+
+  if (!input.actualRevisionId || input.actualRevisionId !== input.expectedRevisionId) {
+    reasons.push(
+      `Revision ID mismatch (expected ${input.expectedRevisionId}, got ${input.actualRevisionId ?? 'none'}).`
+    );
+  }
+
+  // Strict check even when expectedActiveRevisionId is null!
+  if (input.actualActiveRevisionId !== input.expectedActiveRevisionId) {
+    reasons.push(
+      `Published pointer changed (expected ${input.expectedActiveRevisionId ?? 'null'}, got ${input.actualActiveRevisionId ?? 'null'}).`
+    );
+  }
+
+  if (!input.actualContent) {
+    reasons.push('Server returned no draft content.');
+    return { ok: false, reasons };
+  }
+
+  for (const col of REQUIRED_COLLECTIONS) {
+    const expectedList = input.expectedContent[col] as unknown as Record<string, unknown>[];
+    const actualList = input.actualContent[col] as unknown as Record<string, unknown>[];
+
+    if (!Array.isArray(expectedList) || !Array.isArray(actualList)) {
+      reasons.push(`${col}: expected an array.`);
+      continue;
+    }
+
+    const dupErr = validateUniqueIds(actualList, col);
+    if (dupErr) {
+      reasons.push(dupErr);
+      continue;
+    }
+
+    if (actualList.length !== expectedList.length) {
+      reasons.push(`${col}: length mismatch (expected ${expectedList.length}, got ${actualList.length}).`);
+      continue;
+    }
+
+    for (let i = 0; i < expectedList.length; i += 1) {
+      const expItem = expectedList[i]!;
+      const actItem = actualList[i]!;
+      if (expItem.id !== actItem.id) {
+        reasons.push(
+          `${col}[${i}]: order/ID mismatch (expected "${String(expItem.id)}", got "${String(actItem.id)}").`
+        );
+        break;
+      }
+
+      const expNorm = normalizeForResetCompare(expItem) as Record<string, unknown>;
+      const actNorm = normalizeForResetCompare(actItem) as Record<string, unknown>;
+      const allKeys = new Set([...Object.keys(expNorm), ...Object.keys(actNorm)]);
+      for (const key of allKeys) {
+        if (JSON.stringify(expNorm[key]) !== JSON.stringify(actNorm[key])) {
+          reasons.push(
+            `${col}[${i}] (${String(expItem.id)}).${key}: value mismatch.`
+          );
+          break;
+        }
+      }
+      if (reasons.length >= 6) break;
+    }
+    if (reasons.length >= 6) break;
+  }
+
+  return {
+    ok: reasons.length === 0,
+    reasons,
+  };
+}

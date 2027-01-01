@@ -18,6 +18,7 @@ import { ApiError, apiRequest, setUnauthorizedHandler } from './utils/api';
 import {
   applyReconciliationDecisions,
   captureImportPreviewSnapshot,
+  compareResetDraftVerification,
   conflictKey,
   diffImportPreviewSnapshot,
   parseAndValidateImportArchive,
@@ -65,6 +66,7 @@ let savingInFlight = false;
 let reconcilingConflict = false;
 let restoringImport = false;
 let unverifiedReset = false;
+let resetRequestSeq = 0;
 let importPreviewSeq = 0;
 let draftLoading = false;
 let draftLoadFailed = false;
@@ -1203,6 +1205,10 @@ function presentReconcileBanner(result: MultiCollectionReconcileResult, revision
 
   document.getElementById('publishDraftBtn')?.addEventListener('click', async () => {
     if (!currentStaff) return;
+    if (unverifiedReset) {
+      showToast('Publish blocked: reload and verify the unverified reset draft first.');
+      return;
+    }
     if (savingInFlight || reconcilingConflict || restoringImport || pendingReconcile !== null) {
       showToast('Resolve pending saves, conflicts, or restores before publishing.');
       return;
@@ -1725,6 +1731,12 @@ function presentReconcileBanner(result: MultiCollectionReconcileResult, revision
 
       const confirmBtn = document.getElementById('confirmResetDraftBtn') as HTMLButtonElement | null;
       if (confirmBtn) confirmBtn.disabled = true;
+      const userAtStart = currentStaff.id;
+      const myResetSeq = ++resetRequestSeq;
+      const submittedVersions = new Map<TabKey, number>();
+      for (const col of Object.keys(TAB_META) as TabKey[]) {
+        submittedVersions.set(col, editTracker.getVersion(col));
+      }
       restoringImport = true;
       syncActionButtons();
 
@@ -1742,35 +1754,65 @@ function presentReconcileBanner(result: MultiCollectionReconcileResult, revision
           }
         );
 
-        // 2.3: Reload GET /admin/site and verify revision.id, collections, and unchanged activeRevisionId!
-        const verified = await fetchAdminDraftSite();
-        const revMatches = verified.revisionId === committedRev.revisionId;
-        const pubUnchanged =
-          priorActiveRevId === null || verified.activeRevisionId === priorActiveRevId;
-        const collectionsMatch = Boolean(
-          verified.content &&
-            (Object.keys(TAB_META) as TabKey[]).every(
-              (col) => verified.content![col].length === defaultContent[col].length
-            )
-        );
+        // R5-01: Ignore late responses from older reset requests or after account switch.
+        if (myResetSeq !== resetRequestSeq || currentStaff?.id !== userAtStart) return;
 
-        if (!revMatches || !pubUnchanged || !collectionsMatch || !verified.content) {
+        // R5-01 (2.3): Reload GET /admin/site and strictly verify revision ID,
+        // published pointer (including null!), ordered IDs, editable fields, and media refs.
+        const verified = await fetchAdminDraftSite();
+        if (myResetSeq !== resetRequestSeq || currentStaff?.id !== userAtStart) return;
+
+        const verification = compareResetDraftVerification({
+          expectedRevisionId: committedRev.revisionId,
+          actualRevisionId: verified.revisionId,
+          expectedActiveRevisionId: priorActiveRevId,
+          actualActiveRevisionId: verified.activeRevisionId,
+          expectedContent: defaultContent,
+          actualContent: verified.content,
+        });
+
+        if (!verification.ok || !verified.content) {
           unverifiedReset = true;
+          const detailText = verification.reasons.slice(0, 3).map(escapeHtml).join(' ');
           setBanner(
             'error',
             `<strong>Unverified reset:</strong> Draft revision ${escapeHtml(committedRev.revisionId)} was created, ` +
-              `but server verification failed (${!revMatches ? 'revision ID mismatch' : !pubUnchanged ? 'published pointer changed' : 'collection mismatch'}). ` +
-              `Publishing is blocked until reconciled. ` +
+              `but server verification failed (${detailText || 'content mismatch'}). ` +
+              `Your local draft is retained and publishing is blocked until reviewed. ` +
               `<button type="button" id="reconcileResetBtn" class="btn btn-sm admin-btn-outline" style="margin-left:8px;">Reload Server Draft</button>`
           );
           document.getElementById('reconcileResetBtn')?.addEventListener('click', () => {
             if (currentStaff) void loadServerDraft(currentStaff, true);
           });
           setStatus('Reset unverified — reload required', true);
+          syncActionButtons();
           return;
         }
 
-        // Only clear dirty flags and show success AFTER server verification passes (2.3)!
+        // Preserve newer local edits if any tab changed while reset was in flight (R5-01).
+        const midFlightEditedTabs = (Object.keys(TAB_META) as TabKey[]).filter(
+          (col) => editTracker.getVersion(col) !== (submittedVersions.get(col) ?? 0)
+        );
+        if (midFlightEditedTabs.length > 0) {
+          unverifiedReset = true;
+          currentDraftRevisionId = verified.revisionId;
+          activeRevisionId = verified.activeRevisionId;
+          setBanner(
+            'error',
+            `<strong>Reset needs review:</strong> Draft rev-${committedRev.revisionNumber} saved on server, ` +
+              `but local edits occurred in (${escapeHtml(midFlightEditedTabs.join(', '))}) during the request. ` +
+              `Your newer edits are preserved and publishing is blocked until reconciled. ` +
+              `<button type="button" id="reconcileResetBtn" class="btn btn-sm admin-btn-outline" style="margin-left:8px;">Reload Server Draft</button>`
+          );
+          document.getElementById('reconcileResetBtn')?.addEventListener('click', () => {
+            if (currentStaff) void loadServerDraft(currentStaff, true);
+          });
+          setStatus('Reset needs review — unsaved edits kept', true);
+          syncActionButtons();
+          return;
+        }
+
+        // Only clear dirty flags and show success AFTER strict server verification passes (R5-01)!
         invalidateImportPreview();
         unverifiedReset = false;
         activeRevisionId = verified.activeRevisionId;
@@ -1784,7 +1826,9 @@ function presentReconcileBanner(result: MultiCollectionReconcileResult, revision
         setBanner(null, '');
         setStatus(`Draft reset · rev-${committedRev.revisionNumber}`, false);
         showToast(`Reset saved as draft rev-${committedRev.revisionNumber}. Published site unchanged.`);
+        syncActionButtons();
       } catch (err) {
+        if (myResetSeq !== resetRequestSeq || currentStaff?.id !== userAtStart) return;
         if (committedRev) {
           unverifiedReset = true;
           setBanner(
@@ -1797,6 +1841,7 @@ function presentReconcileBanner(result: MultiCollectionReconcileResult, revision
             if (currentStaff) void loadServerDraft(currentStaff, true);
           });
           setStatus('Reset unverified — reload required', true);
+          syncActionButtons();
           return;
         }
         const isConflict = err instanceof ApiError && err.status === 409;

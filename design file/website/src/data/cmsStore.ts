@@ -192,8 +192,8 @@ export async function fetchAdminDraftSite(): Promise<{
   const res = await apiRequest<AdminSiteApiResponse>('/admin/site', { timeoutMs: 8000 });
   return {
     siteKey: res.siteKey,
-    activeRevisionId: res.activeRevisionId,
-    draftRevisionId: res.draftRevisionId,
+    activeRevisionId: res.activeRevisionId ?? null,
+    draftRevisionId: res.draftRevisionId ?? null,
     revisionId: res.revision?.id ?? null,
     revisionNumber: res.revision?.revisionNumber ?? null,
     revisionStatus: res.revision?.status ?? null,

@@ -4,6 +4,7 @@ import test from 'node:test';
 import {
   applyReconciliationDecisions,
   captureImportPreviewSnapshot,
+  compareResetDraftVerification,
   diffImportPreviewSnapshot,
   parseAndValidateImportArchive,
   reconcileAllCollections,
@@ -432,4 +433,103 @@ test('R4-01 (behavioral): diffImportPreviewSnapshot detects post-preview edits, 
   });
   assert.equal(multiDiff.stale, true);
   assert.ok(multiDiff.reasons.length >= 4);
+});
+
+test('R5-01 (behavioral): compareResetDraftVerification checks values, media refs, order, duplicates, and null active pointer', () => {
+  const expected = {
+    services: [
+      { id: 's1', title: 'MARKETING SYSTEMS', desc: 'A' },
+      { id: 's2', title: 'ENGINEERING', desc: 'B' },
+    ],
+    projects: [{ id: 'p1', title: 'Alpha', mediaId: 'med-1', imageUrl: 'https://cdn.test/1.png' }],
+    pipeline: [],
+    team: [{ id: 't1', name: 'Harsh', mediaId: 'med-t1', photoUrl: 'https://cdn.test/t1.png' }],
+    testimonials: [],
+    faqs: [],
+    advisorKb: [],
+  };
+
+  // Valid normalized match (extra documented server metadata + incidental whitespace ignored)
+  const validActual = structuredClone(expected);
+  validActual.services[0].title = '  MARKETING SYSTEMS  ';
+  validActual.services[0].updatedAt = '2027-01-01T00:00:00.000Z';
+  assert.equal(
+    compareResetDraftVerification({
+      expectedRevisionId: 'rev-3',
+      actualRevisionId: 'rev-3',
+      expectedActiveRevisionId: null,
+      actualActiveRevisionId: null,
+      expectedContent: expected,
+      actualContent: validActual,
+    }).ok,
+    true
+  );
+
+  // Same item count, mismatched field value -> rejected
+  const badTitle = structuredClone(expected);
+  badTitle.services[0].title = 'Mismatched title';
+  const rTitle = compareResetDraftVerification({
+    expectedRevisionId: 'rev-3',
+    actualRevisionId: 'rev-3',
+    expectedActiveRevisionId: 'rev-1',
+    actualActiveRevisionId: 'rev-1',
+    expectedContent: expected,
+    actualContent: badTitle,
+  });
+  assert.equal(rTitle.ok, false);
+  assert.match(rTitle.reasons.join(' '), /services\[0\] \(s1\)\.title/);
+
+  // Initially null published pointer becomes non-null -> rejected
+  const rNullPtr = compareResetDraftVerification({
+    expectedRevisionId: 'rev-3',
+    actualRevisionId: 'rev-3',
+    expectedActiveRevisionId: null,
+    actualActiveRevisionId: 'rev-unexpected',
+    expectedContent: expected,
+    actualContent: expected,
+  });
+  assert.equal(rNullPtr.ok, false);
+  assert.match(rNullPtr.reasons.join(' '), /Published pointer changed/);
+
+  // Reordered records -> rejected
+  const reordered = structuredClone(expected);
+  reordered.services.reverse();
+  const rOrder = compareResetDraftVerification({
+    expectedRevisionId: 'rev-3',
+    actualRevisionId: 'rev-3',
+    expectedActiveRevisionId: 'rev-1',
+    actualActiveRevisionId: 'rev-1',
+    expectedContent: expected,
+    actualContent: reordered,
+  });
+  assert.equal(rOrder.ok, false);
+  assert.match(rOrder.reasons.join(' '), /order\/ID mismatch/);
+
+  // Replaced media reference -> rejected
+  const replacedMedia = structuredClone(expected);
+  replacedMedia.team[0].mediaId = 'med-wrong';
+  const rMedia = compareResetDraftVerification({
+    expectedRevisionId: 'rev-3',
+    actualRevisionId: 'rev-3',
+    expectedActiveRevisionId: 'rev-1',
+    actualActiveRevisionId: 'rev-1',
+    expectedContent: expected,
+    actualContent: replacedMedia,
+  });
+  assert.equal(rMedia.ok, false);
+  assert.match(rMedia.reasons.join(' '), /team\[0\] \(t1\)\.mediaId/);
+
+  // Duplicate IDs -> rejected
+  const dupIds = structuredClone(expected);
+  dupIds.services[1].id = 's1';
+  const rDup = compareResetDraftVerification({
+    expectedRevisionId: 'rev-3',
+    actualRevisionId: 'rev-3',
+    expectedActiveRevisionId: 'rev-1',
+    actualActiveRevisionId: 'rev-1',
+    expectedContent: expected,
+    actualContent: dupIds,
+  });
+  assert.equal(rDup.ok, false);
+  assert.match(rDup.reasons.join(' '), /Duplicate ID/);
 });

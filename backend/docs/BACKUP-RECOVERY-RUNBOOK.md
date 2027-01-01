@@ -23,8 +23,15 @@ What `npm run backup:run` guarantees:
 6. Updates `<BACKUP_DIR>/latest-verified.json` **only** when the entire cycle is `complete`.
 7. Sends an operator alert webhook and exits with code `1` on any incomplete run — **never** retiring prior verified backups.
 
-## 3. Source-Denied Restore Drill (`T03B`)
-Prepare an isolated empty recovery database and destination buckets (`TARGET_SUPABASE_URL`, `TARGET_SUPABASE_SERVICE_ROLE_KEY`, `TARGET_SUPABASE_PUBLIC_BUCKET`, `TARGET_SUPABASE_PRIVATE_BUCKET`) with **no access to the primary source bucket**.
+## 3. Source-Denied Restore Drill (`T03B`, `R6-04`)
+Prepare an isolated empty recovery database and destination buckets with **no access to the primary source bucket**. Set **all five** explicit recovery target variables (`backup:restore --apply` **never** falls back to source `DATABASE_URL` or `SUPABASE_*`):
+- `TARGET_DATABASE_URL`
+- `TARGET_SUPABASE_URL`
+- `TARGET_SUPABASE_SERVICE_ROLE_KEY`
+- `TARGET_SUPABASE_PUBLIC_BUCKET`
+- `TARGET_SUPABASE_PRIVATE_BUCKET`
+
+Intentional in-place recovery requires passing `--allow-in-place` explicitly (and verifies target matches source identity). Before any media record or upload is created, the target author is checked for `ACTIVE` status in `TARGET_DATABASE_URL`.
 
 1. Inspect `<BACKUP_DIR>/latest-verified.json` and choose `<runId>`.
 2. Run zero-write preflight checksum verification:

@@ -10,6 +10,7 @@ import {
   type CloudBackupSnapshot,
 } from '../modules/content/cloudBackup.js';
 import { createPrismaContentStore } from '../modules/content/prismaStore.js';
+import { validateRecoveryTargetConfig } from '../modules/content/recoveryGuard.js';
 
 function readArg(flag: string): string | null {
   const idx = process.argv.indexOf(flag);
@@ -22,15 +23,19 @@ function readArg(flag: string): string | null {
  * Usage:
  *   npm run backup:restore -- --run <runId> --dry-run
  *   npm run backup:restore -- --run <runId> --apply --author-id <userId>
+ *   npm run backup:restore -- --run <runId> --apply --allow-in-place --author-id <userId>
  *
- * Notice: NEVER connects to source Supabase storage!
- * Uses TARGET_SUPABASE_URL / TARGET_SUPABASE_SERVICE_ROLE_KEY (or SUPABASE_* in an isolated recovery env).
+ * Notice: NEVER connects to or falls back to source DATABASE_URL / SUPABASE_*!
+ * Requires explicit TARGET_DATABASE_URL, TARGET_SUPABASE_URL, TARGET_SUPABASE_SERVICE_ROLE_KEY,
+ * TARGET_SUPABASE_PUBLIC_BUCKET, and TARGET_SUPABASE_PRIVATE_BUCKET for --apply.
+ * Intentional in-place recovery requires --allow-in-place explicitly.
  * Always saves the restored content as a SEPARATE DRAFT revision leaving activeRevisionId untouched.
  */
 async function main() {
   const env = loadEnv();
   const runId = readArg('--run');
   const apply = process.argv.includes('--apply');
+  const allowInPlace = process.argv.includes('--allow-in-place');
   const dryRun = process.argv.includes('--dry-run') || !apply;
   const authorId = readArg('--author-id') ?? process.env.RESTORE_AUTHOR_ID ?? null;
 
@@ -90,26 +95,43 @@ async function main() {
     return;
   }
 
-  const targetUrl = process.env.TARGET_SUPABASE_URL ?? env.SUPABASE_URL;
-  const targetKey = process.env.TARGET_SUPABASE_SERVICE_ROLE_KEY ?? env.SUPABASE_SERVICE_ROLE_KEY;
-  const targetPublic = process.env.TARGET_SUPABASE_PUBLIC_BUCKET ?? env.SUPABASE_STORAGE_PUBLIC_BUCKET;
-  const targetPrivate = process.env.TARGET_SUPABASE_PRIVATE_BUCKET ?? env.SUPABASE_STORAGE_PRIVATE_BUCKET;
+  // R6-04: Explicit, complete recovery target validation — ZERO fallback to source credentials!
+  const targetValidation = validateRecoveryTargetConfig({
+    targetDatabaseUrl: process.env.TARGET_DATABASE_URL ?? null,
+    targetSupabaseUrl: process.env.TARGET_SUPABASE_URL ?? null,
+    targetServiceRoleKey: process.env.TARGET_SUPABASE_SERVICE_ROLE_KEY ?? null,
+    targetPublicBucket: process.env.TARGET_SUPABASE_PUBLIC_BUCKET ?? null,
+    targetPrivateBucket: process.env.TARGET_SUPABASE_PRIVATE_BUCKET ?? null,
+    sourceDatabaseUrl: env.DATABASE_URL,
+    sourceSupabaseUrl: env.SUPABASE_URL ?? null,
+    allowInPlace,
+  });
 
-  if (!targetUrl || !targetKey) {
-    throw new Error('Target storage credentials (TARGET_SUPABASE_URL & TARGET_SUPABASE_SERVICE_ROLE_KEY) are required for --apply.');
+  if (!targetValidation.ok) {
+    throw new Error(targetValidation.reason);
   }
   if (!authorId) {
     throw new Error('--author-id <userId> (or RESTORE_AUTHOR_ID) is required for --apply.');
   }
 
-  const prisma = new PrismaClient({ datasources: { db: { url: env.DATABASE_URL } } });
+  // Construct Prisma STRICTLY with TARGET_DATABASE_URL (never source DATABASE_URL!).
+  const prisma = new PrismaClient({ datasources: { db: { url: targetValidation.targetDatabaseUrl } } });
   try {
+    // R6-04 (02): Verify author exists and is ACTIVE in the target DB BEFORE any media rows/uploads!
+    const targetAuthor = await prisma.user.findUnique({
+      where: { id: authorId },
+      select: { id: true, status: true },
+    });
+    if (!targetAuthor || targetAuthor.status !== 'ACTIVE') {
+      throw new Error(`Restore author "${authorId}" does not exist or is not ACTIVE in the target database.`);
+    }
+
     const contentStore = createPrismaContentStore(prisma);
     const targetStorage = createSupabaseTargetStorageAdapter({
-      supabaseUrl: targetUrl,
-      serviceRoleKey: targetKey,
-      publicBucket: targetPublic,
-      privateBucket: targetPrivate,
+      supabaseUrl: targetValidation.targetSupabaseUrl,
+      serviceRoleKey: targetValidation.targetServiceRoleKey,
+      publicBucket: targetValidation.targetPublicBucket,
+      privateBucket: targetValidation.targetPrivateBucket,
     });
 
     const restoreReport = await restoreCloudBackupWithoutSource({
@@ -172,6 +194,13 @@ async function main() {
     const reportPath = path.join(rootDir, 'runs', `restore-${runId}.json`);
     const summary = {
       mode: 'apply',
+      recoveryMode: targetValidation.mode,
+      targetAliases: {
+        database: targetValidation.targetDatabase.redactedAlias,
+        storage: targetValidation.targetStorage.redactedAlias,
+        publicBucket: targetValidation.targetPublicBucket,
+        privateBucket: targetValidation.targetPrivateBucket,
+      },
       ok: true,
       runId,
       restoredFromRevision: snapshot.revision.revisionNumber,

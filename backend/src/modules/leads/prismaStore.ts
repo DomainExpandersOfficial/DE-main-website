@@ -126,7 +126,7 @@ export function createPrismaLeadsStore(prisma: PrismaClient): LeadsStore {
         }
 
         return { status: 'created' as const, lead, reference: lead.reference };
-      });
+      }, { maxWait: 10_000, timeout: 15_000 });
     },
 
     async listLeads(filters) {

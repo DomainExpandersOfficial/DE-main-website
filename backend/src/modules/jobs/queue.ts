@@ -119,6 +119,44 @@ export async function claimNextJob(
  * Completes a job ONLY if this worker still owns the exact claim (workerId + attempt number).
  * Prevents a slow/zombie worker from overwriting a reclaimed job's outcome (A4.2).
  */
+export async function claimSpecificJobById(
+  prisma: Pick<PrismaClient, '$queryRaw'>,
+  input: {
+    jobId: string;
+    workerId: string;
+    expectedType?: string;
+    maxAttemptsLimit: number;
+    leaseSeconds: number;
+  }
+): Promise<ClaimedJob | null> {
+  const leaseCutoff = new Date(Date.now() - input.leaseSeconds * 1000);
+  const rows = await prisma.$queryRaw<ClaimedJob[]>`
+    WITH target_job AS (
+      SELECT id
+      FROM jobs
+      WHERE id = ${input.jobId}
+        AND (${input.expectedType ?? null}::text IS NULL OR type = ${input.expectedType ?? null})
+        AND attempts < LEAST(max_attempts, ${input.maxAttemptsLimit})
+        AND (
+          (status IN ('PENDING', 'FAILED') AND available_at <= NOW())
+          OR (status = 'PROCESSING' AND locked_at <= ${leaseCutoff})
+        )
+      FOR UPDATE SKIP LOCKED
+      LIMIT 1
+    )
+    UPDATE jobs
+    SET status = 'PROCESSING',
+        attempts = attempts + 1,
+        locked_at = NOW(),
+        locked_by = ${input.workerId},
+        updated_at = NOW()
+    FROM target_job
+    WHERE jobs.id = target_job.id
+    RETURNING jobs.id, jobs.type, jobs.payload_json, jobs.attempts, jobs.max_attempts, jobs.dedupe_key, jobs.locked_by
+  `;
+  return rows[0] ?? null;
+}
+
 export async function finishClaimedJob(
   prisma: Pick<PrismaClient, 'job'>,
   input: JobFinishInput

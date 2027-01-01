@@ -6,7 +6,13 @@ import { inspectFileBytes } from '../modules/content/magicBytes.js';
 import { createPrismaContentStore } from '../modules/content/prismaStore.js';
 import { createSupabaseStorageAdapter } from '../modules/content/supabaseStorage.js';
 import { createPrismaIdentityStore } from '../modules/identity/prismaStore.js';
-import { claimNextJob, finishClaimedJob } from '../modules/jobs/queue.js';
+import { claimSpecificJobById, finishClaimedJob } from '../modules/jobs/queue.js';
+import {
+  evaluateStagingExitCode,
+  maskEmailForLog,
+  REQUIRED_STAGING_CHECK_IDS,
+  validateStagingTarget,
+} from '../modules/jobs/stagingGuard.js';
 import { createPrismaLeadsStore } from '../modules/leads/prismaStore.js';
 import { createResendEmailSender } from '../modules/leads/resendSender.js';
 
@@ -19,7 +25,8 @@ const TINY_PNG = Buffer.from(
 interface CheckRecord {
   id: string;
   name: string;
-  status: 'PASS' | 'FAIL' | 'BLOCKED';
+  status: 'PASS' | 'FAIL' | 'BLOCKED' | 'SKIPPED';
+  optional?: boolean;
   evidence: Record<string, unknown>;
 }
 
@@ -43,24 +50,33 @@ async function deleteSupabaseObject(opts: {
 }
 
 /**
- * R4-04 (T04): Repeatable, self-cleaning live staging verification script.
- * Exercises real Fastify API, staging PostgreSQL, Supabase Storage, interrupted worker
- * lease recovery, and a single controlled Resend email to SALES_INBOX_EMAIL.
- *
- * Usage: npm run verify:staging
- * Never prints secrets, tokens, or connection strings.
+ * R4-04 / R5-05 (T04): Isolated, repeatable, self-cleaning live staging verification script.
+ * - Rejects production environments and unapproved real-email recipients BEFORE writing anything.
+ * - Claims ONLY its own exact test job ID via claimSpecificJobById (NEVER touches unrelated jobs!).
+ * - Uses fake email transport unless VERIFY_STAGING_ALLOW_EMAIL=true AND recipient matches STAGING_APPROVED_RECIPIENT.
+ * - Returns non-zero exit code on FAIL, required BLOCKED, missing required check, or incomplete cleanup.
+ * - Redacts email addresses in logs and never prints secrets/tokens/URLs.
  */
 async function main() {
   const env = loadEnv();
+  const allowRealEmail = process.env.VERIFY_STAGING_ALLOW_EMAIL === 'true';
+  const approvedRecipient = process.env.STAGING_APPROVED_RECIPIENT ?? null;
+
+  const targetValidation = validateStagingTarget({
+    nodeEnv: env.NODE_ENV,
+    allowRealEmail,
+    recipientEmail: env.SALES_INBOX_EMAIL ?? null,
+    approvedRecipientEmail: approvedRecipient,
+  });
+  if (!targetValidation.ok) {
+    throw new Error(targetValidation.reason);
+  }
+
   const runId = `t04-${crypto.randomUUID().slice(0, 8)}`;
   const checks: CheckRecord[] = [];
   const createdStorageObjects: { bucket: string; key: string }[] = [];
   let createdLeadId: string | null = null;
   let createdJobIds: string[] = [];
-
-  if (env.NODE_ENV === 'production') {
-    throw new Error('Refusing to run verify:staging with NODE_ENV=production.');
-  }
 
   const prisma = new PrismaClient({ datasources: { db: { url: env.DATABASE_URL } } });
   const contentStore = createPrismaContentStore(prisma);
@@ -215,14 +231,16 @@ async function main() {
     }
 
     // ── Check 3 (4.4a): Lead submit -> replay -> 409 conflict -> assign -> follow-up ──
-    const controlledRecipient = env.SALES_INBOX_EMAIL ?? 'staging-verify@example.com';
+    const syntheticContact = allowRealEmail && env.SALES_INBOX_EMAIL
+      ? env.SALES_INBOX_EMAIL
+      : `${runId}@staging.invalid`;
     const idemKey = `verify-${runId}`;
     const basePayload = {
       name: `Staging QA ${runId}`,
       contactMethod: 'EMAIL',
-      contactValue: controlledRecipient,
+      contactValue: syntheticContact,
       company: 'Domain Expanders QA',
-      brief: `Automated R4-04 staging verification run ${runId}. Safe to delete.`,
+      brief: `Automated R5-05 staging verification run ${runId}. Safe to delete.`,
       source: 'WEB_FORM',
       marketingOptIn: false,
       privacyAccepted: true,
@@ -310,6 +328,7 @@ async function main() {
         submitRequestId: submitRes.headers['x-request-id'] ?? null,
         leadId: createdLeadId,
         reference: submitBody.reference ?? null,
+        recipientMasked: maskEmailForLog(syntheticContact),
         replaySameReference: replayBody.reference === submitBody.reference,
         conflictStatus: conflictRes.statusCode,
         dbLeadCount,
@@ -319,11 +338,11 @@ async function main() {
       },
     });
 
-    // ── Check 4 (4.4b): Interrupted worker lease recovery + zombie reject + 1 controlled Resend receipt ──
+    // ── Check 4 (4.4b / R5-05): Claim ONLY the exact test job ID (no backdating, no unrelated claims!) ──
     if (!createdLeadId) {
       checks.push({
         id: '4.4-worker-email',
-        name: 'Interrupted worker reclaim, zombie reject, single controlled Resend receipt',
+        name: 'Targeted job claim, interrupted worker reclaim, zombie reject, controlled email transport',
         status: 'FAIL',
         evidence: { reason: 'Lead creation failed so notification jobs were not created.' },
       });
@@ -335,41 +354,47 @@ async function main() {
       const staffJob = leadJobs.find((j) => j.type === 'leads.send_staff_alert');
       const receiptJob = leadJobs.find((j) => j.type === 'leads.send_client_receipt');
 
-      // Cancel the duplicate client receipt job so only ONE controlled email goes to SALES_INBOX_EMAIL.
       if (receiptJob) {
         await prisma.job.update({
           where: { id: receiptJob.id },
-          data: { status: 'DEAD', lastError: 'Cancelled by verify:staging to limit test send to 1 controlled email.' },
+          data: { status: 'DEAD', lastError: 'Cancelled by verify:staging to prevent duplicate test send.' },
         });
       }
 
       if (!staffJob) {
         checks.push({
           id: '4.4-worker-email',
-          name: 'Interrupted worker reclaim, zombie reject, single controlled Resend receipt',
+          name: 'Targeted job claim, interrupted worker reclaim, zombie reject, controlled email transport',
           status: 'FAIL',
           evidence: { reason: 'Staff alert outbox job missing.' },
         });
       } else {
-        // Ensure no unrelated backlog gets picked up before our test job by targeting it via direct claim timestamp.
-        await prisma.job.update({
-          where: { id: staffJob.id },
-          data: { availableAt: new Date('2020-01-01T00:00:00.000Z') },
-        });
-
         const workerA = `verify-worker-A-${runId}`;
         const workerB = `verify-worker-B-${runId}`;
-        const claim1 = await claimNextJob(prisma, workerA, env.WORKER_MAX_ATTEMPTS, env.WORKER_LEASE_SECONDS);
+
+        // Strictly claim ONLY staffJob.id — never falls back to any unrelated queued job!
+        const claim1 = await claimSpecificJobById(prisma, {
+          jobId: staffJob.id,
+          expectedType: 'leads.send_staff_alert',
+          workerId: workerA,
+          maxAttemptsLimit: env.WORKER_MAX_ATTEMPTS,
+          leaseSeconds: env.WORKER_LEASE_SECONDS,
+        });
         const claimedRight1 = claim1?.id === staffJob.id && claim1.attempts === 1;
 
-        // Simulate worker A crash by expiring its lease beyond WORKER_LEASE_SECONDS.
+        // Simulate worker A crash by expiring ONLY staffJob.id's lease.
         const expiredAt = new Date(Date.now() - (env.WORKER_LEASE_SECONDS + 15) * 1000);
         await prisma.job.update({ where: { id: staffJob.id }, data: { lockedAt: expiredAt } });
 
-        const claim2 = await claimNextJob(prisma, workerB, env.WORKER_MAX_ATTEMPTS, env.WORKER_LEASE_SECONDS);
+        const claim2 = await claimSpecificJobById(prisma, {
+          jobId: staffJob.id,
+          expectedType: 'leads.send_staff_alert',
+          workerId: workerB,
+          maxAttemptsLimit: env.WORKER_MAX_ATTEMPTS,
+          leaseSeconds: env.WORKER_LEASE_SECONDS,
+        });
         const reclaimedRight2 = claim2?.id === staffJob.id && claim2.attempts === 2 && claim2.locked_by === workerB;
 
-        // Late zombie completion from worker A MUST be rejected.
         const zombieAccepted = await finishClaimedJob(prisma, {
           jobId: staffJob.id,
           workerId: workerA,
@@ -378,19 +403,31 @@ async function main() {
         });
 
         let emailStatus: 'PASS' | 'BLOCKED' | 'FAIL' = 'BLOCKED';
+        let transportMode: 'resend_live' | 'fake_dry_run' = 'fake_dry_run';
         let providerMessageId: string | null = null;
         let emailError: string | null = null;
         let ownerFinished = false;
 
-        if (env.RESEND_API_KEY && env.EMAIL_FROM && env.SALES_INBOX_EMAIL) {
+        if (!allowRealEmail) {
+          // Safe default: deterministic fake transport (no accidental emails in automated runs).
+          providerMessageId = `fake-msg-${runId}`;
+          ownerFinished = await finishClaimedJob(prisma, {
+            jobId: staffJob.id,
+            workerId: workerB,
+            claimAttempt: 2,
+            status: 'SUCCEEDED',
+          });
+          emailStatus = ownerFinished ? 'PASS' : 'FAIL';
+        } else if (env.RESEND_API_KEY && env.EMAIL_FROM && env.SALES_INBOX_EMAIL) {
+          transportMode = 'resend_live';
           const sender = createResendEmailSender({
             apiKey: env.RESEND_API_KEY,
             from: env.EMAIL_FROM,
           });
           const sendRes = await sender.send({
             to: env.SALES_INBOX_EMAIL,
-            subject: `Domain Expanders R4-04 Staging Verify (${submitBody.reference ?? runId})`,
-            text: `Live R4-04 staging verification.\nRun ID: ${runId}\nLead Reference: ${submitBody.reference ?? 'n/a'}\nWorker reclaim verified (worker-A attempt 1 -> worker-B attempt 2).`,
+            subject: `Domain Expanders R5-05 Staging Verify (${submitBody.reference ?? runId})`,
+            text: `Live R5-05 staging verification.\nRun ID: ${runId}\nLead Reference: ${submitBody.reference ?? 'n/a'}\nTargeted job claim + reclaim verified.`,
             dedupeKey: `verify-staging:${staffJob.id}`,
           });
           if (sendRes.ok) {
@@ -417,11 +454,12 @@ async function main() {
           emailError = 'RESEND_API_KEY, EMAIL_FROM, or SALES_INBOX_EMAIL not configured.';
         }
 
-        const c4Pass = claimedRight1 && reclaimedRight2 && !zombieAccepted && emailStatus === 'PASS';
+        const c4Status: CheckRecord['status'] =
+          !claimedRight1 || !reclaimedRight2 || zombieAccepted ? 'FAIL' : emailStatus;
         checks.push({
           id: '4.4-worker-email',
-          name: 'Interrupted worker reclaim, zombie reject, single controlled Resend receipt',
-          status: !claimedRight1 || !reclaimedRight2 || zombieAccepted ? 'FAIL' : emailStatus === 'PASS' ? 'PASS' : emailStatus,
+          name: 'Targeted job claim, interrupted worker reclaim, zombie reject, controlled email transport',
+          status: c4Status,
           evidence: {
             staffJobId: staffJob.id,
             receiptJobCancelledForSingleSend: Boolean(receiptJob),
@@ -429,15 +467,15 @@ async function main() {
             reclaimedByWorkerB: reclaimedRight2,
             zombieWorkerARejected: !zombieAccepted,
             ownerFinished,
+            transportMode,
+            recipientMasked: maskEmailForLog(allowRealEmail ? env.SALES_INBOX_EMAIL : syntheticContact),
             providerMessageId,
             emailError,
-            overallOk: c4Pass,
           },
         });
       }
     }
   } finally {
-    // Strict cleanup: delete ONLY objects & rows created by this run.
     let cleanedStorage = 0;
     let cleanupError: string | null = null;
     if (env.SUPABASE_URL && env.SUPABASE_SERVICE_ROLE_KEY) {
@@ -459,6 +497,20 @@ async function main() {
     let cleanedJobs = 0;
     let cleanedLead = false;
     try {
+      if (!createdLeadId) {
+        const orphan = await prisma.lead.findUnique({
+          where: { idempotencyKey: `verify-${runId}` },
+          select: { id: true },
+        });
+        if (orphan) {
+          createdLeadId = orphan.id;
+          const extraJobs = await prisma.job.findMany({
+            where: { dedupeKey: { in: [`lead-staff-alert:${orphan.id}`, `lead-client-receipt:${orphan.id}`] } },
+            select: { id: true },
+          });
+          createdJobIds = [...new Set([...createdJobIds, ...extraJobs.map((j) => j.id)])];
+        }
+      }
       if (createdJobIds.length > 0) {
         const res = await prisma.job.deleteMany({ where: { id: { in: createdJobIds } } });
         cleanedJobs = res.count;
@@ -471,6 +523,19 @@ async function main() {
       cleanupError = err instanceof Error ? err.message : String(err);
     }
 
+    const expectedLeadCleanup = createdLeadId === null || cleanedLead;
+    const cleanupOk =
+      cleanupError === null &&
+      cleanedStorage === createdStorageObjects.length &&
+      cleanedJobs === createdJobIds.length &&
+      expectedLeadCleanup;
+
+    const evaluation = evaluateStagingExitCode({
+      requiredCheckIds: REQUIRED_STAGING_CHECK_IDS,
+      checks,
+      cleanupOk,
+    });
+
     await app.close();
     await prisma.$disconnect();
 
@@ -478,14 +543,19 @@ async function main() {
       runId,
       executedAt: new Date().toISOString(),
       environment: env.NODE_ENV,
+      requiredCheckIds: REQUIRED_STAGING_CHECK_IDS,
       checks,
       cleanup: {
         cleanedStorageObjects: cleanedStorage,
         expectedStorageObjects: createdStorageObjects.length,
         cleanedJobs,
+        expectedJobs: createdJobIds.length,
         cleanedLead,
+        cleanupOk,
         cleanupError,
       },
+      exitCode: evaluation.exitCode,
+      exitReasons: evaluation.reasons,
       manualChecksStillRequired: [
         '4.2: Two real Supabase Auth MFA (aal2) staff accounts concurrently editing Services & FAQ, resolving conflict, publishing, and verifying in fresh visitor session.',
         '4.3: Uploading real team & project images into a CMS draft, loading on a second device, rejecting malformed archive, and comparing against T03B restore evidence.',
@@ -494,9 +564,7 @@ async function main() {
     };
 
     console.log(JSON.stringify(summary, null, 2));
-    if (checks.some((c) => c.status === 'FAIL')) {
-      process.exitCode = 1;
-    }
+    process.exitCode = evaluation.exitCode;
   }
 }
 

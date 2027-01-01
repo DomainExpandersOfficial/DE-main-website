@@ -45,7 +45,23 @@ Prepare an isolated empty recovery database and destination buckets (`TARGET_SUP
    - Published site (`activeRevisionId`) remains untouched.
 5. Record evidence: `runId`, `createdDraftRevisionId`, `uniqueAssetsRestored`, `referencesRewritten`, `elapsedMs` (RTO), and age of backup (RPO) from `<BACKUP_DIR>/runs/restore-<runId>.json`.
 
-## 4. Handling Incomplete or Corrupted Runs
-- If `backup:run` exits `1`, inspect `<BACKUP_DIR>/runs/<runId>.json` and alert webhook payload. Do **not** prune or delete previous verified snapshots.
+## 4. Handling Incomplete, Corrupted, or Locked Runs (`R5-02`, `R5-03`)
+- If `backup:run` exits `1`, inspect `<BACKUP_DIR>/runs/<runId>.json`, `<BACKUP_DIR>/lock-state.json`, and alert webhook payload. Do **not** prune or delete previous verified snapshots.
+- **Lock recovery (`backup.lock`):**
+  - Active locks record `{ ownerToken, host, pid, cycleId, purpose, acquiredAt, heartbeatAt, leaseExpiresAt }`. Long runs renew their lease via heartbeat (`30s`).
+  - Expired leases are reclaimed atomically with owner verification; a resumed old owner that lost its lease returns `lease_lost` and **cannot** publish `latest-verified.json` or release the new owner's lock.
+  - **Legacy or malformed locks** (missing `ownerToken` / `leaseExpiresAt`) emit `backup.lock_ambiguous` and return `skipped_locked` — **never** blindly delete them until operations confirms no writer is active.
+  - Repeated skips emit `backup.repeated_skips` alerts.
+- **Verified restore (`PENDING → verify → READY`):**
+  - `backup:restore --apply` creates `PENDING` media records, uploads to run-specific keys, reads bytes back to verify exact byte count + SHA-256 checksum, and marks `READY` **only** after verification passes.
+  - On upload/read-back/DB failure, staged objects are deleted, media rows are marked `QUARANTINED`, and no draft replaces the prior revision.
 - If `backup:restore --dry-run` fails, stop immediately — do **not** run `--apply` until selecting a verified run from `latest-verified.json`.
-- If a valid restore fails mid-write, reconcile created `restored/<runId>/` objects in the target bucket before retrying.
+
+## 5. Orphan Media Reclamation & Retention Controls (`R5-04`)
+- Automated object deletion remains **OFF** during scheduled backups until operations reviews a dry-run candidate list and approves the first limited run.
+- `reclaimUnusedBackupObjects()` defaults to `dryRun: true`, coordinates with the same `backup.lock` (`purpose: 'retention'`), aborts on any unreadable/missing/corrupt manifest, rejects symlinks and paths outside `<BACKUP_DIR>/objects/`, enforces `gracePeriodMs` (default `7` days since `firstSeenUnusedAt` in `orphan-gc-state.json`), and deletes in bounded batches after refreshing the retained set.
+
+## 6. Escalation Contacts
+- Release owner / primary on-call: _(assign before production launch)_
+- Backup & storage operations: _(assign before production launch)_
+- Security / auth (`aal2` MFA & webhook alerts): _(assign before production launch)_

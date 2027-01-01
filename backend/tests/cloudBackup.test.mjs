@@ -704,8 +704,13 @@ test('R5-04: orphan reclamation preserves shared & retained files, respects grac
     assert.equal(snapA.status, 'complete');
     assert.equal(snapB.status, 'complete');
 
-    // Expire snapshot A (remove its manifest JSON).
+    // Expire snapshot A (remove its manifest JSON) and keep valid latest-verified.json pointing to snap-B.
     await fs.unlink(path.join(backupDir, 'snapshots', 'snap-A.json'));
+    await fs.writeFile(
+      path.join(backupDir, 'latest-verified.json'),
+      JSON.stringify({ updatedAt: '2027-01-01T00:00:00.000Z', cycleId: 'c-b', runIds: ['snap-B'] }, null, 2),
+      'utf8'
+    );
 
     const day0 = new Date('2027-01-01T00:00:00.000Z');
     const graceMs = 7 * 24 * 60 * 60 * 1000;
@@ -883,6 +888,83 @@ test('R6-01: expired backup lease fails verify and renew at exact boundary and b
     assert.equal(stalledRun.status, 'lease_lost');
     const latestAfter = JSON.parse(await fs.readFile(path.join(backupDir, 'latest-verified.json'), 'utf8'));
     assert.deepEqual(latestAfter.runIds, latestBefore.runIds);
+  } finally {
+    await fs.rm(backupDir, { recursive: true, force: true });
+  }
+});
+
+test('R6-02: cleanup aborts with zero deletions on corrupt, malformed, missing-when-nonempty, or mismatched latest-verified.json', async () => {
+  const backupDir = await fs.mkdtemp(path.join(os.tmpdir(), 'de-r6-02-index-'));
+  try {
+    const objectsDir = path.join(backupDir, 'objects');
+    const samplePath = path.join(objectsDir, 'sample');
+    const latestPath = path.join(backupDir, 'latest-verified.json');
+    const gcStatePath = path.join(backupDir, 'orphan-gc-state.json');
+    await fs.mkdir(objectsDir, { recursive: true });
+    await fs.writeFile(samplePath, Buffer.from('protected-sample-bytes'), 'utf8');
+
+    // 1. Exact audit repro: corrupt JSON in latest-verified.json + 1 dummy object + 0 manifests + dryRun=false + grace=0
+    await fs.writeFile(latestPath, '{corrupt-json', 'utf8');
+    const corruptRes = await reclaimUnusedBackupObjects({
+      storeRootDir: backupDir,
+      dryRun: false,
+      gracePeriodMs: 0,
+    });
+    assert.equal(corruptRes.status, 'aborted');
+    assert.equal(corruptRes.deletedKeys.length, 0);
+    assert.equal(await fs.readFile(samplePath, 'utf8'), 'protected-sample-bytes');
+    await assert.rejects(() => fs.stat(gcStatePath), 'aborted scan must NOT advance orphan-gc-state.json');
+
+    // 2. Missing runIds
+    await fs.writeFile(latestPath, JSON.stringify({ updatedAt: '2027-01-01T00:00:00.000Z' }), 'utf8');
+    assert.equal((await reclaimUnusedBackupObjects({ storeRootDir: backupDir, dryRun: false, gracePeriodMs: 0 })).status, 'aborted');
+    assert.equal(await fs.readFile(samplePath, 'utf8'), 'protected-sample-bytes');
+
+    // 3. Wrong type for runIds / empty string entry
+    await fs.writeFile(latestPath, JSON.stringify({ runIds: 'not-an-array' }), 'utf8');
+    assert.equal((await reclaimUnusedBackupObjects({ storeRootDir: backupDir, dryRun: false, gracePeriodMs: 0 })).status, 'aborted');
+    await fs.writeFile(latestPath, JSON.stringify({ runIds: [''] }), 'utf8');
+    assert.equal((await reclaimUnusedBackupObjects({ storeRootDir: backupDir, dryRun: false, gracePeriodMs: 0 })).status, 'aborted');
+    assert.equal(await fs.readFile(samplePath, 'utf8'), 'protected-sample-bytes');
+
+    // 4. Pinned runId missing from snapshots/
+    await fs.writeFile(latestPath, JSON.stringify({ runIds: ['missing-run-id'] }), 'utf8');
+    assert.equal((await reclaimUnusedBackupObjects({ storeRootDir: backupDir, dryRun: false, gracePeriodMs: 0 })).status, 'aborted');
+    assert.equal(await fs.readFile(samplePath, 'utf8'), 'protected-sample-bytes');
+
+    // 5. Missing latest-verified.json while objects exist -> blocked!
+    await fs.unlink(latestPath);
+    assert.equal((await reclaimUnusedBackupObjects({ storeRootDir: backupDir, dryRun: false, gracePeriodMs: 0 })).status, 'aborted');
+    assert.equal(await fs.readFile(samplePath, 'utf8'), 'protected-sample-bytes');
+
+    // 6. Valid uninitialized empty store (no index, no snapshots, no objects) -> safe no-op complete!
+    await fs.unlink(samplePath);
+    const emptyRes = await reclaimUnusedBackupObjects({ storeRootDir: backupDir, dryRun: false, gracePeriodMs: 0 });
+    assert.equal(emptyRes.status, 'complete');
+    assert.equal(emptyRes.candidateCount, 0);
+    assert.equal(emptyRes.deletedKeys.length, 0);
+
+    // 7. Index corrupted AFTER discovery before the first deletion -> abort with zero deletions!
+    await fs.writeFile(samplePath, Buffer.from('post-scan-protected'), 'utf8');
+    const postScanSnapDir = path.join(backupDir, 'snapshots');
+    await fs.mkdir(postScanSnapDir, { recursive: true });
+    await fs.writeFile(
+      path.join(postScanSnapDir, 'snap-ok.json'),
+      JSON.stringify({ runId: 'snap-ok', copiedObjects: [] }),
+      'utf8'
+    );
+    await fs.writeFile(latestPath, JSON.stringify({ runIds: ['snap-ok'] }), 'utf8');
+    const midCorrupt = await reclaimUnusedBackupObjects({
+      storeRootDir: backupDir,
+      dryRun: false,
+      gracePeriodMs: 0,
+      onBeforeDelete: async () => {
+        await fs.writeFile(latestPath, '{corrupted-mid-scan', 'utf8');
+      },
+    });
+    assert.equal(midCorrupt.status, 'aborted');
+    assert.equal(midCorrupt.deletedKeys.length, 0);
+    assert.equal(await fs.readFile(samplePath, 'utf8'), 'post-scan-protected');
   } finally {
     await fs.rm(backupDir, { recursive: true, force: true });
   }

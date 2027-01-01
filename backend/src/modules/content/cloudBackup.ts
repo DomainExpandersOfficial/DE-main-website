@@ -1386,11 +1386,31 @@ async function listFilesRecursiveNoSymlinks(
   return out;
 }
 
+async function hasAnyFileInDir(dirPath: string): Promise<boolean> {
+  let entries;
+  try {
+    entries = await fs.readdir(dirPath, { withFileTypes: true });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    return true;
+  }
+  for (const entry of entries) {
+    const full = path.join(dirPath, entry.name);
+    if (entry.isDirectory()) {
+      if (await hasAnyFileInDir(full)) return true;
+    } else {
+      return true;
+    }
+  }
+  return false;
+}
+
 async function buildRetainedObjectSet(
   rootDir: string,
   pinnedBackupKeys: string[]
 ): Promise<{ ok: true; retainedSnapshotCount: number; referencedKeys: Set<string> } | { ok: false; reason: string }> {
   const snapshotsDir = path.join(rootDir, 'snapshots');
+  const objectsDir = path.join(rootDir, 'objects');
   const latestPath = path.join(rootDir, 'latest-verified.json');
   const referencedKeys = new Set<string>(pinnedBackupKeys.map((k) => k.replace(/\\/g, '/')));
 
@@ -1428,13 +1448,43 @@ async function buildRetainedObjectSet(
     }
   }
 
-  // Ensure every pinned latest-verified runId actually exists as a readable manifest!
-  const latest = await readJsonFile<{ runIds?: string[] }>(latestPath).catch(() => null);
-  if (latest && Array.isArray(latest.runIds)) {
-    for (const runId of latest.runIds) {
-      if (!availableRunIds.has(runId)) {
-        return { ok: false, reason: `Latest verified snapshot missing from snapshots/: ${runId}` };
+  // R6-02: Distinguish missing, unreadable, and invalid latest-verified.json (NEVER catch-to-null!).
+  let rawLatest: string;
+  try {
+    rawLatest = await fs.readFile(latestPath, 'utf8');
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') {
+      const objectsExist = await hasAnyFileInDir(objectsDir);
+      if (snapshotFiles.length === 0 && !objectsExist) {
+        // Valid uninitialized empty store -> safe no-op.
+        return { ok: true, retainedSnapshotCount: 0, referencedKeys };
       }
+      return { ok: false, reason: 'Missing latest-verified.json index while backup data exists.' };
+    }
+    return { ok: false, reason: `Unreadable latest-verified.json index (${code ?? 'io_error'}).` };
+  }
+
+  let latestParsed: unknown;
+  try {
+    latestParsed = JSON.parse(rawLatest);
+  } catch {
+    return { ok: false, reason: 'Corrupt latest-verified.json index (invalid JSON).' };
+  }
+
+  if (!latestParsed || typeof latestParsed !== 'object' || Array.isArray(latestParsed)) {
+    return { ok: false, reason: 'Invalid latest-verified.json index (expected JSON object).' };
+  }
+  const latestObj = latestParsed as Record<string, unknown>;
+  if (!Array.isArray(latestObj.runIds) || latestObj.runIds.length === 0) {
+    return { ok: false, reason: 'Invalid latest-verified.json index (runIds must be a non-empty array).' };
+  }
+  for (const runId of latestObj.runIds) {
+    if (typeof runId !== 'string' || !runId.trim()) {
+      return { ok: false, reason: 'Invalid latest-verified.json index (runIds contains empty or non-string entry).' };
+    }
+    if (!availableRunIds.has(runId)) {
+      return { ok: false, reason: `Latest verified snapshot missing from snapshots/: ${runId}` };
     }
   }
 
@@ -1458,6 +1508,7 @@ export async function reclaimUnusedBackupObjects(input: {
   pinnedBackupKeys?: string[];
   leaseMs?: number;
   now?: Date | (() => Date);
+  onBeforeDelete?: () => Promise<void> | void;
 }): Promise<OrphanReclaimResult> {
   const dryRun = input.dryRun ?? true;
   const gracePeriodMs = input.gracePeriodMs ?? 7 * 24 * 60 * 60 * 1000;
@@ -1564,6 +1615,10 @@ export async function reclaimUnusedBackupObjects(input: {
     const failedKeys: { backupKey: string; error: string }[] = [];
 
     if (!dryRun && eligibleFiles.length > 0) {
+      if (input.onBeforeDelete) {
+        await input.onBeforeDelete();
+      }
+
       // R6-01: Recheck valid unexpired lease inside mutex & refresh retained set right before deleting!
       const stillOwned = await verifyBackupLockOwnership(rootDir, ownerToken, nowFn);
       if (!stillOwned) {

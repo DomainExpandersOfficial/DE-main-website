@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import type { SiteContent } from './schema.js';
 import type { MediaAssetRecord, MediaVisibility, RevisionRecord } from './types.js';
@@ -472,7 +473,7 @@ export interface PersistentBackupRecord {
 }
 
 export interface PersistentBackupCycleResult {
-  status: 'complete' | 'incomplete' | 'skipped_locked';
+  status: 'complete' | 'incomplete' | 'skipped_locked' | 'lease_lost';
   cycleId: string;
   startedAt: string;
   finishedAt: string;
@@ -481,6 +482,297 @@ export interface PersistentBackupCycleResult {
   alertError: string | null;
   prunedRunIds: string[];
   latestVerifiedRunIds: string[];
+  skipReason?: 'active_lease' | 'ambiguous_legacy_lock' | 'mutex_busy';
+  recoveredFromOwnerToken?: string | null;
+  consecutiveSkips?: number;
+}
+
+export interface BackupLockRecord {
+  ownerToken: string;
+  host: string;
+  pid: number;
+  cycleId: string;
+  purpose: 'backup' | 'retention';
+  acquiredAt: string;
+  heartbeatAt: string;
+  leaseExpiresAt: string;
+}
+
+export interface BackupLockState {
+  consecutiveSkips: number;
+  lastSkippedAt: string | null;
+  lastRecoveredAt: string | null;
+  lastRecoveredFromOwner: string | null;
+  lastVerifiedAt: string | null;
+  lastAmbiguousAt: string | null;
+}
+
+const DEFAULT_LOCK_LEASE_MS = 5 * 60 * 1000;
+const DEFAULT_SKIP_ALERT_THRESHOLD = 2;
+const LOCK_MUTEX_STALE_MS = 30_000;
+
+function isValidLockRecord(value: unknown): value is BackupLockRecord {
+  if (!value || typeof value !== 'object') return false;
+  const r = value as Record<string, unknown>;
+  return (
+    typeof r.ownerToken === 'string' &&
+    r.ownerToken.length >= 8 &&
+    typeof r.host === 'string' &&
+    r.host.length > 0 &&
+    typeof r.pid === 'number' &&
+    typeof r.cycleId === 'string' &&
+    typeof r.acquiredAt === 'string' &&
+    typeof r.heartbeatAt === 'string' &&
+    typeof r.leaseExpiresAt === 'string' &&
+    Number.isFinite(Date.parse(r.leaseExpiresAt))
+  );
+}
+
+async function atomicWriteJson(filePath: string, data: unknown): Promise<void> {
+  const dir = path.dirname(filePath);
+  await fs.mkdir(dir, { recursive: true });
+  const tmpPath = `${filePath}.${crypto.randomUUID()}.tmp`;
+  await fs.writeFile(tmpPath, JSON.stringify(data, null, 2), 'utf8');
+  await fs.rename(tmpPath, filePath);
+}
+
+async function withLockMutex<T>(rootDir: string, nowFn: () => Date, fn: () => Promise<T>): Promise<{ ok: true; value: T } | { ok: false }> {
+  const mutexPath = path.join(rootDir, 'backup.lock.mutex');
+  const maxAttempts = 20;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      const fh = await fs.open(mutexPath, 'wx');
+      await fh.writeFile(JSON.stringify({ at: nowFn().toISOString(), pid: process.pid }), 'utf8');
+      await fh.close();
+      try {
+        const value = await fn();
+        return { ok: true, value };
+      } finally {
+        await fs.rm(mutexPath, { force: true }).catch(() => undefined);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+      // Clear only genuinely abandoned short-lived mutex files (never backup.lock itself!).
+      try {
+        const stat = await fs.stat(mutexPath);
+        if (nowFn().getTime() - stat.mtimeMs > LOCK_MUTEX_STALE_MS) {
+          await fs.rm(mutexPath, { force: true }).catch(() => undefined);
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      await new Promise((r) => setTimeout(r, 10 + attempt * 5));
+    }
+  }
+  return { ok: false };
+}
+
+async function readLockState(rootDir: string): Promise<BackupLockState> {
+  const existing = await readJsonFile<Partial<BackupLockState>>(path.join(rootDir, 'lock-state.json')).catch(() => null);
+  return {
+    consecutiveSkips: typeof existing?.consecutiveSkips === 'number' ? existing.consecutiveSkips : 0,
+    lastSkippedAt: typeof existing?.lastSkippedAt === 'string' ? existing.lastSkippedAt : null,
+    lastRecoveredAt: typeof existing?.lastRecoveredAt === 'string' ? existing.lastRecoveredAt : null,
+    lastRecoveredFromOwner: typeof existing?.lastRecoveredFromOwner === 'string' ? existing.lastRecoveredFromOwner : null,
+    lastVerifiedAt: typeof existing?.lastVerifiedAt === 'string' ? existing.lastVerifiedAt : null,
+    lastAmbiguousAt: typeof existing?.lastAmbiguousAt === 'string' ? existing.lastAmbiguousAt : null,
+  };
+}
+
+export async function acquireBackupLock(input: {
+  rootDir: string;
+  cycleId: string;
+  purpose: 'backup' | 'retention';
+  leaseMs?: number;
+  skipAlertThreshold?: number;
+  now?: () => Date;
+}): Promise<
+  | { acquired: true; lock: BackupLockRecord; recoveredFromOwnerToken: string | null }
+  | {
+      acquired: false;
+      reason: 'active_lease' | 'ambiguous_legacy_lock' | 'mutex_busy';
+      consecutiveSkips: number;
+      shouldAlert: boolean;
+      existingLock?: BackupLockRecord | null;
+    }
+> {
+  const nowFn = input.now ?? (() => new Date());
+  const leaseMs = input.leaseMs ?? DEFAULT_LOCK_LEASE_MS;
+  const skipAlertThreshold = Math.max(1, input.skipAlertThreshold ?? DEFAULT_SKIP_ALERT_THRESHOLD);
+  const lockPath = path.join(input.rootDir, 'backup.lock');
+  const statePath = path.join(input.rootDir, 'lock-state.json');
+
+  await fs.mkdir(input.rootDir, { recursive: true });
+
+  const res = await withLockMutex(input.rootDir, nowFn, async () => {
+    const now = nowFn();
+    const nowIso = now.toISOString();
+    const lockState = await readLockState(input.rootDir);
+
+    let rawContent: string | null = null;
+    try {
+      rawContent = await fs.readFile(lockPath, 'utf8');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    }
+
+    let recoveredFromOwnerToken: string | null = null;
+
+    if (rawContent !== null) {
+      let parsed: unknown = null;
+      try {
+        parsed = JSON.parse(rawContent);
+      } catch {
+        parsed = null;
+      }
+
+      if (!isValidLockRecord(parsed)) {
+        // R5-02 (03): Treat malformed or legacy locks (e.g. PID-only 2020 lock) as operator alerts — NEVER blindly delete!
+        const nextSkips = lockState.consecutiveSkips + 1;
+        await atomicWriteJson(statePath, {
+          ...lockState,
+          consecutiveSkips: nextSkips,
+          lastSkippedAt: nowIso,
+          lastAmbiguousAt: nowIso,
+        });
+        return {
+          acquired: false as const,
+          reason: 'ambiguous_legacy_lock' as const,
+          consecutiveSkips: nextSkips,
+          shouldAlert: true,
+          existingLock: null,
+        };
+      }
+
+      const expiresMs = Date.parse(parsed.leaseExpiresAt);
+      if (now.getTime() < expiresMs) {
+        // Healthy active lease — NEVER delete based on age alone!
+        const nextSkips = lockState.consecutiveSkips + 1;
+        await atomicWriteJson(statePath, {
+          ...lockState,
+          consecutiveSkips: nextSkips,
+          lastSkippedAt: nowIso,
+        });
+        return {
+          acquired: false as const,
+          reason: 'active_lease' as const,
+          consecutiveSkips: nextSkips,
+          shouldAlert: nextSkips >= skipAlertThreshold,
+          existingLock: parsed,
+        };
+      }
+
+      // Expired lease -> atomic owner-checked takeover!
+      recoveredFromOwnerToken = parsed.ownerToken;
+    }
+
+    const newLock: BackupLockRecord = {
+      ownerToken: crypto.randomUUID(),
+      host: os.hostname(),
+      pid: process.pid,
+      cycleId: input.cycleId,
+      purpose: input.purpose,
+      acquiredAt: nowIso,
+      heartbeatAt: nowIso,
+      leaseExpiresAt: new Date(now.getTime() + leaseMs).toISOString(),
+    };
+
+    await atomicWriteJson(lockPath, newLock);
+    await atomicWriteJson(statePath, {
+      ...lockState,
+      consecutiveSkips: 0,
+      ...(recoveredFromOwnerToken
+        ? { lastRecoveredAt: nowIso, lastRecoveredFromOwner: recoveredFromOwnerToken }
+        : {}),
+    });
+
+    return {
+      acquired: true as const,
+      lock: newLock,
+      recoveredFromOwnerToken,
+    };
+  });
+
+  if (!res.ok) {
+    return {
+      acquired: false,
+      reason: 'mutex_busy',
+      consecutiveSkips: 0,
+      shouldAlert: false,
+    };
+  }
+  return res.value;
+}
+
+export async function verifyBackupLockOwnership(rootDir: string, ownerToken: string): Promise<boolean> {
+  const lockPath = path.join(rootDir, 'backup.lock');
+  try {
+    const parsed = JSON.parse(await fs.readFile(lockPath, 'utf8'));
+    return isValidLockRecord(parsed) && parsed.ownerToken === ownerToken;
+  } catch {
+    return false;
+  }
+}
+
+export async function renewBackupLock(input: {
+  rootDir: string;
+  ownerToken: string;
+  leaseMs?: number;
+  now?: () => Date;
+}): Promise<boolean> {
+  const nowFn = input.now ?? (() => new Date());
+  const leaseMs = input.leaseMs ?? DEFAULT_LOCK_LEASE_MS;
+  const lockPath = path.join(input.rootDir, 'backup.lock');
+
+  const res = await withLockMutex(input.rootDir, nowFn, async () => {
+    let parsed: unknown = null;
+    try {
+      parsed = JSON.parse(await fs.readFile(lockPath, 'utf8'));
+    } catch {
+      return false;
+    }
+    if (!isValidLockRecord(parsed) || parsed.ownerToken !== input.ownerToken) {
+      return false;
+    }
+    const now = nowFn();
+    const renewed: BackupLockRecord = {
+      ...parsed,
+      heartbeatAt: now.toISOString(),
+      leaseExpiresAt: new Date(now.getTime() + leaseMs).toISOString(),
+    };
+    await atomicWriteJson(lockPath, renewed);
+    return true;
+  });
+
+  return res.ok ? res.value : false;
+}
+
+export async function releaseBackupLock(input: {
+  rootDir: string;
+  ownerToken: string;
+  now?: () => Date;
+}): Promise<boolean> {
+  const nowFn = input.now ?? (() => new Date());
+  const lockPath = path.join(input.rootDir, 'backup.lock');
+
+  const res = await withLockMutex(input.rootDir, nowFn, async () => {
+    let parsed: unknown = null;
+    try {
+      parsed = JSON.parse(await fs.readFile(lockPath, 'utf8'));
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
+      return false;
+    }
+    if (!isValidLockRecord(parsed) || parsed.ownerToken !== input.ownerToken) {
+      // NEVER delete another owner's lock!
+      return false;
+    }
+    await fs.rm(lockPath, { force: true });
+    return true;
+  });
+
+  return res.ok ? res.value : false;
 }
 
 function encodeStoragePathForWrite(key: string): string {
@@ -600,40 +892,90 @@ export async function runPersistentBackupCycle(input: {
   minCompleteToKeep?: number;
   alertWebhookUrl?: string;
   fetchImpl?: typeof fetch;
-  now?: Date;
+  now?: Date | (() => Date);
+  leaseMs?: number;
+  heartbeatIntervalMs?: number;
+  skipAlertThreshold?: number;
+  onBeforeFinalize?: (info: { ownerToken: string; cycleId: string; rootDir: string }) => Promise<void> | void;
 }): Promise<PersistentBackupCycleResult> {
-  const now = input.now ?? new Date();
-  const startedAt = now.toISOString();
+  const nowFn =
+    typeof input.now === 'function'
+      ? input.now
+      : input.now instanceof Date
+        ? () => input.now as Date
+        : () => new Date();
+  const startedAtDate = nowFn();
+  const startedAt = startedAtDate.toISOString();
   const stamp = startedAt.replace(/[:.]/g, '-');
   const cycleId = `cycle-${stamp}-${crypto.randomUUID().slice(0, 6)}`;
   const rootDir = path.resolve(input.storeRootDir);
-  const lockPath = path.join(rootDir, 'backup.lock');
   const runsDir = path.join(rootDir, 'runs');
   const latestPath = path.join(rootDir, 'latest-verified.json');
+  const lockStatePath = path.join(rootDir, 'lock-state.json');
   const fetchFn = input.fetchImpl ?? fetch;
+  const leaseMs = input.leaseMs ?? DEFAULT_LOCK_LEASE_MS;
+  const heartbeatMs = input.heartbeatIntervalMs ?? 0;
 
   await fs.mkdir(runsDir, { recursive: true });
 
-  // Exclusive lock creation ('wx') prevents overlapping runs (3.2).
-  let lockHandle: fs.FileHandle | null = null;
-  try {
-    lockHandle = await fs.open(lockPath, 'wx');
-    await lockHandle.writeFile(JSON.stringify({ cycleId, startedAt, pid: process.pid }), 'utf8');
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
-      return {
-        status: 'skipped_locked',
-        cycleId,
-        startedAt,
-        finishedAt: new Date().toISOString(),
-        records: [],
-        alertSent: false,
-        alertError: null,
-        prunedRunIds: [],
-        latestVerifiedRunIds: [],
-      };
+  // R5-02: Lease-backed lock with owner token, expired takeover, and ambiguous legacy lock alert.
+  const lockResult = await acquireBackupLock({
+    rootDir,
+    cycleId,
+    purpose: 'backup',
+    leaseMs,
+    skipAlertThreshold: input.skipAlertThreshold,
+    now: nowFn,
+  });
+
+  if (!lockResult.acquired) {
+    let alertSent = false;
+    let alertError: string | null = null;
+    if (lockResult.shouldAlert) {
+      const eventType =
+        lockResult.reason === 'ambiguous_legacy_lock'
+          ? 'backup.lock_ambiguous'
+          : 'backup.repeated_skips';
+      const alert = await sendBackupFailureAlert(
+        input.alertWebhookUrl,
+        {
+          event: eventType,
+          cycleId,
+          startedAt,
+          location: rootDir,
+          reason: lockResult.reason,
+          consecutiveSkips: lockResult.consecutiveSkips,
+        },
+        fetchFn
+      );
+      alertSent = alert.sent;
+      alertError = alert.error;
     }
-    throw err;
+    return {
+      status: 'skipped_locked',
+      cycleId,
+      startedAt,
+      finishedAt: nowFn().toISOString(),
+      records: [],
+      alertSent,
+      alertError,
+      prunedRunIds: [],
+      latestVerifiedRunIds: [],
+      skipReason: lockResult.reason,
+      consecutiveSkips: lockResult.consecutiveSkips,
+    };
+  }
+
+  const ownerToken = lockResult.lock.ownerToken;
+  let leaseLost = false;
+  let heartbeatTimer: NodeJS.Timeout | null = null;
+  if (heartbeatMs > 0) {
+    heartbeatTimer = setInterval(() => {
+      void renewBackupLock({ rootDir, ownerToken, leaseMs, now: nowFn }).then((ok) => {
+        if (!ok) leaseLost = true;
+      });
+    }, heartbeatMs);
+    heartbeatTimer.unref?.();
   }
 
   try {
@@ -701,6 +1043,38 @@ export async function runPersistentBackupCycle(input: {
     const prunedRunIds: string[] = [];
     let latestVerifiedRunIds = existingLatest.runIds;
 
+    if (input.onBeforeFinalize) {
+      await input.onBeforeFinalize({ ownerToken, cycleId, rootDir });
+    }
+
+    // R5-02 (03): Reject final manifest publication if this owner lost its lease!
+    const stillOwned = !leaseLost && (await verifyBackupLockOwnership(rootDir, ownerToken));
+    if (!stillOwned) {
+      const alert = await sendBackupFailureAlert(
+        input.alertWebhookUrl,
+        {
+          event: 'backup.lease_lost',
+          cycleId,
+          startedAt,
+          location: rootDir,
+          previousVerifiedRunIds: existingLatest.runIds,
+        },
+        fetchFn
+      );
+      return {
+        status: 'lease_lost',
+        cycleId,
+        startedAt,
+        finishedAt: nowFn().toISOString(),
+        records,
+        alertSent: alert.sent,
+        alertError: alert.error,
+        prunedRunIds: [],
+        latestVerifiedRunIds: existingLatest.runIds,
+        recoveredFromOwnerToken: lockResult.recoveredFromOwnerToken,
+      };
+    }
+
     if (!allComplete) {
       // 3.4: Keep previous verified backup intact and emit operator alert!
       const alert = await sendBackupFailureAlert(
@@ -719,16 +1093,22 @@ export async function runPersistentBackupCycle(input: {
       alertError = alert.error;
     } else {
       latestVerifiedRunIds = records.map((r) => r.runId);
-      await fs.writeFile(
-        latestPath,
-        JSON.stringify({ updatedAt: new Date().toISOString(), cycleId, runIds: latestVerifiedRunIds }, null, 2),
-        'utf8'
-      );
+      const finishedIso = nowFn().toISOString();
+      await atomicWriteJson(latestPath, {
+        updatedAt: finishedIso,
+        cycleId,
+        runIds: latestVerifiedRunIds,
+      });
+      const currentLockState = await readLockState(rootDir);
+      await atomicWriteJson(lockStatePath, {
+        ...currentLockState,
+        lastVerifiedAt: finishedIso,
+      });
 
       // Safe retention pruning ONLY after a complete verified cycle (3.4).
       const retentionDays = input.retentionDays ?? 30;
       const minCompleteToKeep = Math.max(1, input.minCompleteToKeep ?? 3);
-      const cutoffMs = now.getTime() - retentionDays * 24 * 60 * 60 * 1000;
+      const cutoffMs = nowFn().getTime() - retentionDays * 24 * 60 * 60 * 1000;
       const protectedSet = new Set(latestVerifiedRunIds);
 
       const entryNames = (await fs.readdir(runsDir)).filter((n) => n.endsWith('.json'));
@@ -759,15 +1139,16 @@ export async function runPersistentBackupCycle(input: {
       status: allComplete ? 'complete' : 'incomplete',
       cycleId,
       startedAt,
-      finishedAt: new Date().toISOString(),
+      finishedAt: nowFn().toISOString(),
       records,
       alertSent,
       alertError,
       prunedRunIds,
       latestVerifiedRunIds,
+      recoveredFromOwnerToken: lockResult.recoveredFromOwnerToken,
     };
   } finally {
-    await lockHandle?.close().catch(() => undefined);
-    await fs.rm(lockPath, { force: true }).catch(() => undefined);
+    if (heartbeatTimer) clearInterval(heartbeatTimer);
+    await releaseBackupLock({ rootDir, ownerToken, now: nowFn }).catch(() => undefined);
   }
 }

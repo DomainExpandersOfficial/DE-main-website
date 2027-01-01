@@ -5,9 +5,12 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
+  acquireBackupLock,
   createCloudBackupSnapshot,
   createFilesystemBackupStore,
   createSupabaseTargetStorageAdapter,
+  releaseBackupLock,
+  renewBackupLock,
   restoreCloudBackupWithoutSource,
   runPersistentBackupCycle,
 } from '../dist/modules/content/cloudBackup.js';
@@ -336,5 +339,174 @@ test('R4-03 / T03B: createSupabaseTargetStorageAdapter writes with x-upsert=fals
   assert.equal(pub.url, 'https://recovery-ref.supabase.co/storage/v1/object/public/rec-public/restored/r1/public/a.png');
 
   assert.match(calls[1].url, /\/storage\/v1\/object\/rec-private\/restored\/r1\/private\/b\.webp$/);
-  assert.equal(priv.url, 'https://recovery-ref.supabase.co/storage/v1/object/authenticated/rec-private/restored/r1/private/b.webp');
+  assert.equal(priv.url, 'https://recovery-ref.supabase.co/storage/v1/object/authenticated/rec-private/restored/r1/private/b\.webp');
+});
+
+test('R5-02: abandoned backup lock recovery, ambiguous legacy alert, competing contenders, and lost-lease protection', async () => {
+  const backupDir = await fs.mkdtemp(path.join(os.tmpdir(), 'de-r5-02-locks-'));
+  try {
+    const activeRev = { ...makeRevision(), id: 'rev-lock-1', revisionNumber: 1, status: 'PUBLISHED' };
+    const media = makeMedia();
+    const okSource = {
+      async readObjectForInspection({ storageKey }) {
+        if (storageKey === 'public/team/cloud.png') return { bytes: TINY_PNG, sizeBytes: TINY_PNG.length };
+        if (storageKey === 'private/shared/asset.webp') return { bytes: SHARED_WEBP, sizeBytes: SHARED_WEBP.length };
+        return null;
+      },
+    };
+    const alerts = [];
+    const fetchImpl = async (url, init) => {
+      alerts.push(JSON.parse(String(init.body)));
+      return new Response('ok', { status: 200 });
+    };
+
+    let currentTime = new Date('2027-01-01T02:00:00.000Z');
+    const clock = () => currentTime;
+    const lockPath = path.join(backupDir, 'backup.lock');
+
+    // 1. Legacy PID-only 2020 lock -> skipped_locked + operator alert + lock NOT blindly deleted!
+    await fs.writeFile(
+      lockPath,
+      JSON.stringify({ cycleId: 'old-2020', startedAt: '2020-01-01T00:00:00.000Z', pid: 99999999 }),
+      'utf8'
+    );
+    const legacy = await runPersistentBackupCycle({
+      storeRootDir: backupDir,
+      activeRevision: activeRev,
+      draftRevision: null,
+      allMedia: media,
+      sourceStorage: okSource,
+      alertWebhookUrl: 'https://alerts.test/hook',
+      fetchImpl,
+      now: clock,
+    });
+    assert.equal(legacy.status, 'skipped_locked');
+    assert.equal(legacy.skipReason, 'ambiguous_legacy_lock');
+    assert.equal(legacy.alertSent, true);
+    assert.equal(alerts[alerts.length - 1].event, 'backup.lock_ambiguous');
+    assert.ok(await fs.stat(lockPath), 'ambiguous legacy lock must NOT be blindly deleted');
+
+    // 2. Malformed lock JSON -> also treated as operator alert
+    await fs.writeFile(lockPath, '{not-valid-json', 'utf8');
+    const malformed = await runPersistentBackupCycle({
+      storeRootDir: backupDir,
+      activeRevision: activeRev,
+      draftRevision: null,
+      allMedia: media,
+      sourceStorage: okSource,
+      alertWebhookUrl: 'https://alerts.test/hook',
+      fetchImpl,
+      now: clock,
+    });
+    assert.equal(malformed.status, 'skipped_locked');
+    assert.equal(malformed.skipReason, 'ambiguous_legacy_lock');
+    await fs.unlink(lockPath);
+
+    // 3. Healthy active lease stays exclusive, renewal extends it, repeated skips trigger alert
+    const ownerA = await acquireBackupLock({ rootDir: backupDir, cycleId: 'healthy-A', purpose: 'backup', leaseMs: 60_000, now: clock });
+    assert.equal(ownerA.acquired, true);
+    currentTime = new Date('2027-01-01T02:00:45.000Z');
+    const renewed = await renewBackupLock({ rootDir: backupDir, ownerToken: ownerA.lock.ownerToken, leaseMs: 60_000, now: clock });
+    assert.equal(renewed, true);
+
+    // At 02:01:20 (past original lease, inside renewed lease!) -> still exclusive!
+    currentTime = new Date('2027-01-01T02:01:20.000Z');
+    const skip1 = await runPersistentBackupCycle({
+      storeRootDir: backupDir,
+      activeRevision: activeRev,
+      draftRevision: null,
+      allMedia: media,
+      sourceStorage: okSource,
+      skipAlertThreshold: 2,
+      alertWebhookUrl: 'https://alerts.test/hook',
+      fetchImpl,
+      now: clock,
+    });
+    assert.equal(skip1.status, 'skipped_locked');
+    assert.equal(skip1.skipReason, 'active_lease');
+    assert.equal(skip1.alertSent, false);
+
+    const skip2 = await runPersistentBackupCycle({
+      storeRootDir: backupDir,
+      activeRevision: activeRev,
+      draftRevision: null,
+      allMedia: media,
+      sourceStorage: okSource,
+      skipAlertThreshold: 2,
+      alertWebhookUrl: 'https://alerts.test/hook',
+      fetchImpl,
+      now: clock,
+    });
+    assert.equal(skip2.status, 'skipped_locked');
+    assert.equal(skip2.alertSent, true);
+    assert.equal(alerts[alerts.length - 1].event, 'backup.repeated_skips');
+
+    // 4. Advance past expiry (crashed owner A) -> two contenders race; EXACTLY ONE wins!
+    currentTime = new Date('2027-01-01T02:05:00.000Z');
+    const [race1, race2] = await Promise.all([
+      acquireBackupLock({ rootDir: backupDir, cycleId: 'race-1', purpose: 'backup', leaseMs: 60_000, now: clock }),
+      acquireBackupLock({ rootDir: backupDir, cycleId: 'race-2', purpose: 'backup', leaseMs: 60_000, now: clock }),
+    ]);
+    const winners = [race1, race2].filter((r) => r.acquired);
+    const losers = [race1, race2].filter((r) => !r.acquired);
+    assert.equal(winners.length, 1, 'exactly one contender may take over expired lock');
+    assert.equal(losers.length, 1);
+    assert.equal(winners[0].recoveredFromOwnerToken, ownerA.lock.ownerToken);
+
+    // Resumed old owner A CANNOT release the new winner's lock!
+    const oldReleased = await releaseBackupLock({ rootDir: backupDir, ownerToken: ownerA.lock.ownerToken, now: clock });
+    assert.equal(oldReleased, false);
+    const stillThere = JSON.parse(await fs.readFile(lockPath, 'utf8'));
+    assert.equal(stillThere.ownerToken, winners[0].lock.ownerToken);
+    assert.equal(await releaseBackupLock({ rootDir: backupDir, ownerToken: winners[0].lock.ownerToken, now: clock }), true);
+
+    // 5. Run a baseline complete backup, then test lost-lease owner ABORTS publishing latest-verified.json!
+    const baseline = await runPersistentBackupCycle({
+      storeRootDir: backupDir,
+      activeRevision: activeRev,
+      draftRevision: null,
+      allMedia: media,
+      sourceStorage: okSource,
+      now: clock,
+    });
+    assert.equal(baseline.status, 'complete');
+    const latestBefore = JSON.parse(await fs.readFile(path.join(backupDir, 'latest-verified.json'), 'utf8'));
+
+    let usurperToken = null;
+    const lostRun = await runPersistentBackupCycle({
+      storeRootDir: backupDir,
+      activeRevision: { ...activeRev, id: 'rev-should-not-publish', revisionNumber: 9 },
+      draftRevision: null,
+      allMedia: media,
+      sourceStorage: okSource,
+      leaseMs: 1_000,
+      alertWebhookUrl: 'https://alerts.test/hook',
+      fetchImpl,
+      now: clock,
+      onBeforeFinalize: async () => {
+        // Lease expires and another runner takes over before final manifest write!
+        currentTime = new Date(currentTime.getTime() + 5_000);
+        const take = await acquireBackupLock({
+          rootDir: backupDir,
+          cycleId: 'usurper',
+          purpose: 'backup',
+          leaseMs: 60_000,
+          now: clock,
+        });
+        assert.equal(take.acquired, true);
+        usurperToken = take.lock.ownerToken;
+      },
+    });
+    assert.equal(lostRun.status, 'lease_lost');
+    assert.equal(lostRun.alertSent, true);
+    assert.equal(alerts[alerts.length - 1].event, 'backup.lease_lost');
+    const latestAfter = JSON.parse(await fs.readFile(path.join(backupDir, 'latest-verified.json'), 'utf8'));
+    assert.deepEqual(latestAfter.runIds, latestBefore.runIds, 'lost-lease owner MUST NOT update latest-verified.json');
+    // Usurper lock MUST still be intact!
+    const lockAfterLost = JSON.parse(await fs.readFile(lockPath, 'utf8'));
+    assert.equal(lockAfterLost.ownerToken, usurperToken);
+    await releaseBackupLock({ rootDir: backupDir, ownerToken: usurperToken, now: clock });
+  } finally {
+    await fs.rm(backupDir, { recursive: true, force: true });
+  }
 });

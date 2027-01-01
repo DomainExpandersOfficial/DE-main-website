@@ -1,49 +1,43 @@
-# Release A — Seventh Audit Rehearsal & Sign-Off Record (`29b0a79`)
+# Release A — Eighth Audit Rehearsal & Sign-Off Record (`e1bf030`)
 
-- **Candidate commit:** `29b0a79` (`official/main` — `DomainExpandersOfficial/DE-main-website`)
-- **Audit reference:** `ff68834` (Audit 7 baseline: `81` automated tests, GitHub Actions CI `✓ 2 / 2` green)
-- **Preserved prior work:** `3189a9e` (`POST /api/v1/auth/login` + TOTP MFA + admin login form), Audit 6 fixes (`a757038`, `eb51c5f`, `9af5c38`, `59dcebd`), CI fix (`ff68834`)
-- **Audit 7 fixes included (separate reversible commits):**
-  - `4d5e047` — `R7-01` `PruningInterruption` + two short `withVerifiedBackupLock()` critical sections per eligible snapshot in `cloudBackup.ts` (snapshot removed first, ledger second; stops batch immediately on lease loss/FS error, reports `leftoverLedgerEntry`)
-  - `8b823e4` — `R7-02` `ApprovedRecoveryProfile` (`RECOVERY_EXPECTED_*`) in `recoveryGuard.ts` enforcing an independently approved recovery DB + storage pairing profile before opening clients, documented in `.env.example` & `BACKUP-RECOVERY-RUNBOOK.md`
-  - `29b0a79` — `R7-03` `restoreRunner.ts` (`executeRestoreWithCapturedBase()`) capturing `startingDraftRevisionId` (or `null` for an empty site) BEFORE any media record or upload, passing that exact base to `importDraftRevision()`, quarantining only run-owned unreferenced media on `draft_conflict`, leaving Draft B and `activeRevisionId` untouched, and never auto-retrying
+- **Candidate commit:** `e1bf030` (`official/main` — `DomainExpandersOfficial/DE-main-website`)
+- **Audit reference:** `fac8544` (Audit 8 baseline: `83` automated tests, overall `9.3/10`, readiness `9.0/10`)
+- **Audit 8 fixes included (separate reversible commits):**
+  - `45767f1` — `R8-01` strict `parseStrictIsoTimestampMs()` validation before sorting, selecting protected runs, or deleting any file in `cloudBackup.ts`; aborts entire pruning pass with `status: 'incomplete'`, `pruningInterruption.reason: 'invalid_timestamp'`, `invalidRunIds`, and `prunedRunIds: []` (CLI exit `1`) while preserving all historical snapshots/ledgers and the newly published verified index
+  - `e1bf030` — `R8-02` shared `quarantineMedia()` helper in `restoreRunner.ts` tracking confirmed `quarantinedMediaIds` (only when `updateMediaStatus` returns matching `id` + `status: 'QUARANTINED'`, deduplicated) separately from `quarantineFailures` on both `media_restore_failed` and `draft_conflict` paths
 - **Release decision:** **HOLD** for real client / production data until the pending external dashboard checks below are signed off.
 
-## 1. Automated & Rehearsal Evidence (`29b0a79`)
+## 1. Automated & Rehearsal Evidence (`e1bf030`)
 
 | Check | Result | Evidence |
 | :--- | :--- | :--- |
-| Frontend `npm run verify` | **PASS** | `28/28` unit tests (`180ms`), `tsc --noEmit`, `vite build` (`593ms`) |
-| Backend `npm run verify` | **PASS** | `47/47` unit tests (`1.24s`; `+2` new Audit 7 tests: `R7-01`, `R7-03`, plus extended `R7-02` pairing matrix inside `recovery.test.mjs`), `tsc --noEmit`, `prisma validate`, `build` |
-| Playwright E2E Run 1 | **PASS** | `8/8` (`17.0s`), `RUN1_EXIT=0`, `PORT_4173_AFTER_RUN1=` |
-| Playwright E2E Run 2 | **PASS** | `8/8` (`16.7s`), `RUN2_EXIT=0`, `PORT_4173_AFTER_RUN2=` |
-| `R6-03` refusal (`verify:staging` missing allowlist) | **PASS** | `STAGING_REFUSAL_EXIT=1` (rejected before Prisma/Storage/Email; zero writes) |
-| `R6-04` refusal (`restore --apply` missing `TARGET_*`) | **PASS** | `RESTORE_REFUSAL_EXIT=1` (lists all 5 missing vars; zero fallback to source) |
-| `R7-02` refusal (`restore --apply` missing `RECOVERY_EXPECTED_*`) | **PASS** | `R7_02_PROFILE_REFUSAL_EXIT=1` (synthetic `TARGET_*` supplied, rejected before opening DB/storage clients; zero writes) |
-| Dry-run restore (`2027-01-01T14-34-50-644Z-active-af271c`) | **PASS** | `mode: "dry-run"`, `snapshotStatus: "complete"`, `verifiedUniqueAssets: 0`, `failures: []`, `ok: true`, `RESTORE_DRY_RUN_EXIT=0` |
-| Orphan GC dry-run (`D:\backups\domain-expanders`) | **PASS** | `status: "complete"`, `dryRun: true`, `retainedSnapshotCount: 2`, `candidateCount: 0`, `deletedKeys: []`, `failedKeys: []`, `GC_DRY_RUN_EXIT=0` |
-| Live staging CRM smoke (prior check) | **PASS** | `DE-7272-582F` submitted via live website form → saved in Postgres → delivered via Resend worker |
+| Frontend `npm run verify` | **PASS** | `28/28` unit tests (`195ms`), `tsc --noEmit`, `vite build` (`544ms`) |
+| Backend `npm run verify` | **PASS** | `50/50` locally (`3.50s`, includes `+1` uncommitted local MFA enroll/verify test) / **`49/49` committed** on `e1bf030` (`+2` vs Audit 8 baseline `47`: `R8-01` + `R8-02`), `tsc --noEmit`, `prisma validate`, `build` |
+| Playwright E2E Run 1 | **PASS** | `8/8` (`19.4s`), `RUN1_EXIT=0`, `PORT_4173_AFTER_RUN1=` |
+| Playwright E2E Run 2 | **PASS** | `8/8` (`14.4s`), `RUN2_EXIT=0`, `PORT_4173_AFTER_RUN2=` |
+| Combined disposable rehearsal (`R8-01` + `R8-02`) | **PASS** | Invalid `finishedAt` halted pruning (`status: 'incomplete'`, `reason: 'invalid_timestamp'`, `invalidRunIds: ['hist-invalid']`, `pruned: []`, `histSurvives: true`) → forced upload failure reported `quarantinedMediaIds: ['dst-1']`, `quarantineFailures: []`, DB row `QUARANTINED` → repaired fixture pruned `['hist-invalid']` → clean restore succeeded (`createdDraftRevisionId: 'd2'`, media `READY`) |
 
-*(Total unique automated tests: **83/83 PASS** — `28` frontend + `47` backend + `8` Playwright. Compared to Audit 7 baseline of `81`, `+2` new test cases: `R7-01` pruning lease-expiry interruption test and `R7-03` pre-upload base-capture conflict test, plus expanded `R7-02` pairing matrix assertions.)*
+*(Committed unique automated tests on `e1bf030`: **85/85 PASS** — `28` frontend + `49` backend + `8` Playwright, `+2` over Audit 8 baseline `83`. Local workspace also passed `86/86` with the uncommitted MFA enrollment test.)*
 
-## 2. Audit 7 Finding Traceability (`R7-01` – `R7-03`)
+## 2. Audit 8 Finding Traceability (`R8-01` – `R8-02`)
 
 | Finding | Commit | Verification Result |
 | :--- | :--- | :--- |
-| **`R7-01`** Pruning lease guard | `4d5e047` | Expired lease stops pruning immediately (with and without replacement owner); healthy retention respected; partial snapshot/ledger state reported cleanly via `leftoverLedgerEntry`. |
-| **`R7-02`** Approved recovery pairing | `8b823e4` | Matrix passes: `B+B` allowed; `B+C`, `C+B`, swapped buckets, missing/partial profile, source-equivalent, and unapproved pooler tenant all rejected with zero writes. CLI refusal exit `1` confirmed. |
-| **`R7-03`** Pre-upload restore base capture | `29b0a79` | Deterministic test covers Draft `A` → paused upload → Draft `B` save → `draft_conflict` (Draft `B` & `activeRevisionId` preserved, run-owned media quarantined), empty site `null` → first draft created → `draft_conflict`, and clean restore with no concurrent edit. |
+| **`R8-01`** Invalid date pruning guard | `45767f1` | Reproduced before fix (`Case A (missing): actual 'complete', expected 'incomplete'`). Verified Cases A–D: missing, `null`, blank, non-string, `invalid-date`, impossible calendar date (`2026-02-30`), invalid-first/last ordering, cutoff `-1ms / = / +1ms` boundaries, repair rerun + no-op second pass. Zero deletions on invalid metadata. |
+| **`R8-02`** Quarantine failure report | `e1bf030` | Reproduced before fix (`actual: [], expected: ['dest-m-1']`). Verified Cases A–D: single failed upload (`target_upload_failed`), mixed batch excluding `READY`, `null`/thrown/mismatched status updates, and mixed update failure (1 fails, 2 succeed). |
 
-## 3. Pending External Sign-Off Items (Launch Blockers)
+## 3. Live Staging & External Sign-Off Items
 
-| Item | Status | Required Action |
+| Item | Status | Notes / Required Action |
 | :--- | :--- | :--- |
-| **Two-account `aal2` MFA verification** | **PENDING** | Enroll TOTP MFA on `anshulsoni3019@gmail.com` (and promote to `owner` if needed) + add a second `editor` account in Supabase Auth; confirm `aal2` access, `aal1` rejection on protected actions, and concurrent `Services + FAQ` edit/conflict/reset/publish from a fresh visitor session. |
+| **Owner TOTP MFA (`anshulsoni3019@gmail.com`)** | **DONE (staging)** | Real verified TOTP factor enrolled in Supabase Auth (`status: 'verified'`), `mfaEnabled: true`, promoted to `roles: ['owner']` in staging Postgres. *(UI/route enrollment endpoints are currently local uncommitted files pending separate commit review.)* |
+| **Two-account `aal2` MFA test** | **PENDING** | Add a second `editor` account in Supabase Auth and rehearse live concurrent `Services + FAQ` edit/conflict/reset/publish across two real sessions. |
 | **Independent recovery target & alert (`R4-03` / `R6-04` / `R7-02`)** | **PENDING** | Provision separate recovery project/buckets in Mumbai (`ap-south-1`), set `TARGET_*` and `RECOVERY_EXPECTED_*`, set `BACKUP_ALERT_WEBHOOK_URL`, schedule daily `npm run backup:run`, upload real cloud-only + shared-twice photos, run `backup:restore --apply` + clean-browser verification. |
 | **Retention auto-deletion** | **OFF (by design)** | Keep automated object deletion disabled until operations reviews a real dry-run candidate list and approves the first limited run. |
 | **Production email, DB & seeding** | **PENDING** | Provision production DB in Mumbai (`ap-south-1`), verify custom sending domain in Resend, set `SEED_SYNTHETIC_USERS=false` and `NODE_ENV=production`. |
 | **Escalation contacts & owners** | **PENDING** | Fill release owner, backup/storage ops, and security contacts in [BACKUP-RECOVERY-RUNBOOK.md](./BACKUP-RECOVERY-RUNBOOK.md). |
 
 ## 4. Rollback Note
-- Previous compatible commit before Audit 7 fixes: `ff68834`.
-- Roll back only compatible code while leaving unsafe deletion and unverified recovery apply commands disabled; preserve `D:\backups\domain-expanders\latest-verified.json` and reconcile run-owned quarantined media before retrying any restore.
+- Previous compatible commit before Audit 8 fixes: `fac8544`.
+- If unexpected deletion occurs, stop scheduled pruning immediately, preserve run ledgers and `latest-verified.json`, and reconcile from an independent verified backup.
+- If quarantine reporting regresses, pause restore retries and reconcile every run-owned media record against target storage before reverting only the affected commit with unsafe operations disabled.

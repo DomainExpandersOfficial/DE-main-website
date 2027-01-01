@@ -49,8 +49,11 @@ Prepare an isolated empty recovery database and destination buckets with **no ac
    - Published site (`activeRevisionId`) remains untouched.
 5. Record evidence: `runId`, `createdDraftRevisionId`, `uniqueAssetsRestored`, `referencesRewritten`, `elapsedMs` (RTO), and age of backup (RPO) from `<BACKUP_DIR>/runs/restore-<runId>.json`.
 
-## 4. Handling Incomplete, Corrupted, or Locked Runs (`R5-02`, `R5-03`)
+## 4. Handling Incomplete, Corrupted, or Locked Runs (`R5-02`, `R5-03`, `R8-01`, `R8-02`)
 - If `backup:run` exits `1`, inspect `<BACKUP_DIR>/runs/<runId>.json`, `<BACKUP_DIR>/lock-state.json`, and alert webhook payload. Do **not** prune or delete previous verified snapshots.
+- **Invalid completion timestamps (`R8-01`):**
+  - Before sorting, choosing protected runs, or deleting any file, retention validates every `complete` record's `finishedAt` with strict ISO-8601 parsing (rejects missing, `null`, blank, non-string, malformed, and impossible calendar dates like `2026-02-30`).
+  - If any record is invalid, pruning stops immediately with `status: 'incomplete'`, `pruningInterruption.reason: 'invalid_timestamp'`, `invalidRunIds`, and `prunedRunIds: []` (CLI exits `1`). Preserve all snapshots and ledger files until the affected ledger record is repaired from reliable evidence — if a date cannot be reconstructed, keep pruning paused.
 - **Lock recovery (`backup.lock`):**
   - Active locks record `{ ownerToken, host, pid, cycleId, purpose, acquiredAt, heartbeatAt, leaseExpiresAt }`. Long runs renew their lease via heartbeat (`30s`).
   - Expired leases are reclaimed atomically with owner verification; a resumed old owner that lost its lease returns `lease_lost` and **cannot** publish `latest-verified.json` or release the new owner's lock.
@@ -59,6 +62,7 @@ Prepare an isolated empty recovery database and destination buckets with **no ac
 - **Verified restore (`PENDING → verify → READY`):**
   - `backup:restore --apply` creates `PENDING` media records, uploads to run-specific keys, reads bytes back to verify exact byte count + SHA-256 checksum, and marks `READY` **only** after verification passes.
   - On upload/read-back/DB failure, staged objects are deleted, media rows are marked `QUARANTINED`, and no draft replaces the prior revision.
+  - **`R8-02` quarantine reconciliation:** Failure reports emit `quarantinedMediaIds` (only destination IDs whose `updateMediaStatus` returned `id` match + `status: 'QUARANTINED'`, deduplicated) separately from `quarantineFailures` (`null`, mismatched row, or thrown error). Reconcile any entry in `quarantineFailures` against target DB rows before retrying a restore.
 - If `backup:restore --dry-run` fails, stop immediately — do **not** run `--apply` until selecting a verified run from `latest-verified.json`.
 
 ## 5. Orphan Media Reclamation & Retention Controls (`R5-04`)

@@ -564,6 +564,14 @@ export interface PersistentBackupRecord {
   location: string;
 }
 
+export interface PruningInterruption {
+  reason: 'lease_lost' | 'lease_lost_before_ledger' | 'fs_error';
+  runId: string;
+  removedFiles: string[];
+  leftoverLedgerEntry: string | null;
+  error?: string;
+}
+
 export interface PersistentBackupCycleResult {
   status: 'complete' | 'incomplete' | 'skipped_locked' | 'lease_lost';
   cycleId: string;
@@ -577,6 +585,8 @@ export interface PersistentBackupCycleResult {
   skipReason?: 'active_lease' | 'ambiguous_legacy_lock' | 'mutex_busy';
   recoveredFromOwnerToken?: string | null;
   consecutiveSkips?: number;
+  pruningInterrupted?: boolean;
+  pruningInterruption?: PruningInterruption;
 }
 
 export interface BackupLockRecord {
@@ -1068,6 +1078,7 @@ export async function runPersistentBackupCycle(input: {
   heartbeatIntervalMs?: number;
   skipAlertThreshold?: number;
   onBeforeFinalize?: (info: { ownerToken: string; cycleId: string; rootDir: string }) => Promise<void> | void;
+  onBeforePruneRun?: (info: { ownerToken: string; runId: string; rootDir: string }) => Promise<void> | void;
 }): Promise<PersistentBackupCycleResult> {
   const nowFn =
     typeof input.now === 'function'
@@ -1305,13 +1316,81 @@ export async function runPersistentBackupCycle(input: {
         protectedSet.add(keep.runId);
       }
 
+      let pruningInterrupted = false;
+      let pruningInterruption: PruningInterruption | undefined;
+
       for (const rec of completeDesc) {
         if (protectedSet.has(rec.runId)) continue;
-        if (Date.parse(rec.finishedAt) < cutoffMs) {
-          await fs.rm(path.join(rootDir, rec.snapshotKey), { force: true });
-          await fs.rm(path.join(runsDir, `${rec.runId}.json`), { force: true });
-          prunedRunIds.push(rec.runId);
+        if (Date.parse(rec.finishedAt) >= cutoffMs) continue;
+
+        if (input.onBeforePruneRun) {
+          await input.onBeforePruneRun({ ownerToken, runId: rec.runId, rootDir });
         }
+
+        // R7-01 (02, 03): Check ownership & expiry INSIDE the mutex for snapshot removal FIRST.
+        let snapshotRemoved = false;
+        let snapFsError: string | null = null;
+        const snapStep = await withVerifiedBackupLock(rootDir, ownerToken, nowFn, async () => {
+          if (protectedSet.has(rec.runId) || Date.parse(rec.finishedAt) >= cutoffMs) return;
+          try {
+            await fs.rm(path.join(rootDir, rec.snapshotKey), { force: true });
+            snapshotRemoved = true;
+          } catch (err) {
+            snapFsError = err instanceof Error ? err.message : 'snapshot_rm_failed';
+          }
+        });
+        if (!snapStep.ok || snapFsError) {
+          pruningInterrupted = true;
+          pruningInterruption = {
+            reason: !snapStep.ok ? 'lease_lost' : 'fs_error',
+            runId: rec.runId,
+            removedFiles: [],
+            leftoverLedgerEntry: null,
+            ...(snapFsError ? { error: snapFsError } : {}),
+          };
+          break;
+        }
+        if (!snapshotRemoved) continue;
+
+        // R7-01 (03): Recheck expiry in a second short mutex critical section before removing ledger record.
+        let ledgerFsError: string | null = null;
+        const ledgerStep = await withVerifiedBackupLock(rootDir, ownerToken, nowFn, async () => {
+          try {
+            await fs.rm(path.join(runsDir, `${rec.runId}.json`), { force: true });
+          } catch (err) {
+            ledgerFsError = err instanceof Error ? err.message : 'ledger_rm_failed';
+          }
+        });
+        if (!ledgerStep.ok || ledgerFsError) {
+          pruningInterrupted = true;
+          pruningInterruption = {
+            reason: !ledgerStep.ok ? 'lease_lost_before_ledger' : 'fs_error',
+            runId: rec.runId,
+            removedFiles: [rec.snapshotKey],
+            leftoverLedgerEntry: `runs/${rec.runId}.json`,
+            ...(ledgerFsError ? { error: ledgerFsError } : {}),
+          };
+          break;
+        }
+
+        prunedRunIds.push(rec.runId);
+      }
+
+      if (pruningInterrupted && pruningInterruption) {
+        return {
+          status: pruningInterruption.reason === 'fs_error' ? 'incomplete' : 'lease_lost',
+          cycleId,
+          startedAt,
+          finishedAt: nowFn().toISOString(),
+          records,
+          alertSent,
+          alertError,
+          prunedRunIds,
+          latestVerifiedRunIds,
+          recoveredFromOwnerToken: lockResult.recoveredFromOwnerToken,
+          pruningInterrupted: true,
+          pruningInterruption,
+        };
       }
     }
 

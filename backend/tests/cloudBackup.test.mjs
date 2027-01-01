@@ -969,3 +969,151 @@ test('R6-02: cleanup aborts with zero deletions on corrupt, malformed, missing-w
     await fs.rm(backupDir, { recursive: true, force: true });
   }
 });
+
+test('R7-01: snapshot pruning stops immediately after lease expiry (with and without replacement owner) and preserves healthy retention', async () => {
+  const backupDir = await fs.mkdtemp(path.join(os.tmpdir(), 'de-r7-01-prune-'));
+  try {
+    const snapshotsDir = path.join(backupDir, 'snapshots');
+    const runsDir = path.join(backupDir, 'runs');
+    await fs.mkdir(snapshotsDir, { recursive: true });
+    await fs.mkdir(runsDir, { recursive: true });
+
+    const seedOldRun = async (runId, finishedAt) => {
+      await fs.writeFile(path.join(snapshotsDir, `${runId}.json`), JSON.stringify({ runId, copiedObjects: [] }), 'utf8');
+      await fs.writeFile(
+        path.join(runsDir, `${runId}.json`),
+        JSON.stringify({
+          runId,
+          role: 'active',
+          revisionId: `rev-${runId}`,
+          revisionNumber: 1,
+          status: 'complete',
+          startedAt: finishedAt,
+          finishedAt,
+          elapsedMs: 1,
+          expectedUniqueAssets: 0,
+          copiedUniqueAssets: 0,
+          totalReferences: 0,
+          failedKeys: [],
+          snapshotKey: `snapshots/${runId}.json`,
+          location: backupDir,
+        }),
+        'utf8'
+      );
+    };
+
+    const currentRev = {
+      ...makeRevision(),
+      id: 'rev-curr',
+      revisionNumber: 10,
+      status: 'PUBLISHED',
+      content: { ...makeRevision().content, team: [], projects: [] },
+    };
+    const noopSource = { async readObjectForInspection() { return null; } };
+
+    // Seed 2 old snapshots beyond retentionDays=30 and 1 recent snapshot (minCompleteToKeep=1)
+    await seedOldRun('old-1', '2026-10-01T00:00:00.000Z');
+    await seedOldRun('old-2', '2026-10-02T00:00:00.000Z');
+
+    // Case 1: Lease expires RIGHT AFTER publication (no replacement owner) -> old-1 & old-2 MUST survive!
+    const t0 = Date.parse('2027-01-01T12:00:00.000Z');
+    let nowMs = t0;
+    const clock = () => new Date(nowMs);
+    const expiredRun = await runPersistentBackupCycle({
+      storeRootDir: backupDir,
+      activeRevision: currentRev,
+      draftRevision: null,
+      allMedia: [],
+      sourceStorage: noopSource,
+      retentionDays: 30,
+      minCompleteToKeep: 1,
+      leaseMs: 1_000,
+      heartbeatIntervalMs: 0,
+      now: clock,
+      onBeforePruneRun: async () => {
+        nowMs = t0 + 60_000;
+      },
+    });
+    assert.equal(expiredRun.prunedRunIds.length, 0, 'expired runner must NOT prune snapshots');
+    assert.equal(expiredRun.pruningInterrupted, true);
+    assert.ok(await fs.stat(path.join(snapshotsDir, 'old-1.json')));
+    assert.ok(await fs.stat(path.join(snapshotsDir, 'old-2.json')));
+
+    // Case 2: Replacement owner takes over after expiry -> 0 pruned, winner lock untouched!
+    nowMs = t0;
+    let winnerToken = null;
+    const takenOverRun = await runPersistentBackupCycle({
+      storeRootDir: backupDir,
+      activeRevision: currentRev,
+      draftRevision: null,
+      allMedia: [],
+      sourceStorage: noopSource,
+      retentionDays: 30,
+      minCompleteToKeep: 1,
+      leaseMs: 1_000,
+      heartbeatIntervalMs: 0,
+      now: clock,
+      onBeforePruneRun: async ({ rootDir }) => {
+        nowMs = t0 + 60_000;
+        const take = await acquireBackupLock({ rootDir, cycleId: 'winner', purpose: 'backup', leaseMs: 60_000, now: clock });
+        assert.equal(take.acquired, true);
+        winnerToken = take.lock.ownerToken;
+      },
+    });
+    assert.equal(takenOverRun.prunedRunIds.length, 0);
+    assert.equal(takenOverRun.pruningInterrupted, true);
+    const lockJson = JSON.parse(await fs.readFile(path.join(backupDir, 'backup.lock'), 'utf8'));
+    assert.equal(lockJson.ownerToken, winnerToken);
+    assert.equal(await releaseBackupLock({ rootDir: backupDir, ownerToken: winnerToken, now: clock }), true);
+
+    // Case 3: Lease expires AFTER 1st deletion -> exactly 1 pruned, 2nd survives!
+    nowMs = t0;
+    let pruneCalls = 0;
+    const partialRun = await runPersistentBackupCycle({
+      storeRootDir: backupDir,
+      activeRevision: currentRev,
+      draftRevision: null,
+      allMedia: [],
+      sourceStorage: noopSource,
+      retentionDays: 30,
+      minCompleteToKeep: 1,
+      leaseMs: 1_000,
+      heartbeatIntervalMs: 0,
+      now: clock,
+      onBeforePruneRun: async () => {
+        pruneCalls += 1;
+        if (pruneCalls === 2) {
+          nowMs = t0 + 60_000;
+        }
+      },
+    });
+    assert.equal(partialRun.prunedRunIds.length, 1);
+    assert.equal(partialRun.pruningInterrupted, true);
+    assert.equal(partialRun.pruningInterruption?.reason, 'lease_lost');
+
+    // Case 4: Healthy run finishes pruning remaining eligible old snapshot while keeping latest!
+    nowMs = t0;
+    const healthyRun = await runPersistentBackupCycle({
+      storeRootDir: backupDir,
+      activeRevision: currentRev,
+      draftRevision: null,
+      allMedia: [],
+      sourceStorage: noopSource,
+      retentionDays: 30,
+      minCompleteToKeep: 1,
+      leaseMs: 60_000,
+      heartbeatIntervalMs: 0,
+      now: clock,
+    });
+    assert.equal(healthyRun.status, 'complete');
+    assert.equal(Boolean(healthyRun.pruningInterrupted), false);
+    assert.equal(healthyRun.prunedRunIds.length, 1);
+    await assert.rejects(() => fs.stat(path.join(snapshotsDir, 'old-1.json')));
+    await assert.rejects(() => fs.stat(path.join(snapshotsDir, 'old-2.json')));
+    for (const id of healthyRun.latestVerifiedRunIds) {
+      assert.ok(await fs.stat(path.join(snapshotsDir, `${id}.json`)));
+    }
+  } finally {
+    await fs.rm(backupDir, { recursive: true, force: true });
+  }
+});

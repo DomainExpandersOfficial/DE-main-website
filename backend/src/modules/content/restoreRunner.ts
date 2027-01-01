@@ -51,6 +51,11 @@ export interface RestoreTargetStorage {
   }): Promise<void>;
 }
 
+export interface QuarantineFailure {
+  mediaId: string;
+  reason: string;
+}
+
 export type ExecuteRestoreResult =
   | {
       ok: true;
@@ -72,6 +77,7 @@ export type ExecuteRestoreResult =
       currentRevisionId: string | null;
       createdMediaIds: string[];
       quarantinedMediaIds: string[];
+      quarantineFailures: QuarantineFailure[];
       runOwnedStorageKeys: string[];
       failures: { mediaId: string; storageKey: string; reason: string }[];
       elapsedMs: number;
@@ -101,6 +107,42 @@ export async function executeRestoreWithCapturedBase(input: {
 
   const createdMediaIds: string[] = [];
   const runOwnedStorageKeys: string[] = [];
+  // R8-02: Track confirmed quarantines and failed quarantine updates per restore attempt.
+  const confirmedQuarantined = new Set<string>();
+  const quarantineFailures = new Map<string, QuarantineFailure>();
+
+  const quarantineMedia = async (mediaId: string): Promise<void> => {
+    try {
+      const updated = await input.contentStore.updateMediaStatus({
+        id: mediaId,
+        status: 'QUARANTINED',
+      });
+      if (!updated) {
+        if (!confirmedQuarantined.has(mediaId)) {
+          quarantineFailures.set(mediaId, { mediaId, reason: 'media_not_found' });
+        }
+        return;
+      }
+      if (updated.id !== mediaId || updated.status !== 'QUARANTINED') {
+        if (!confirmedQuarantined.has(mediaId)) {
+          quarantineFailures.set(mediaId, {
+            mediaId,
+            reason: `unexpected_status:${updated.id}:${updated.status}`,
+          });
+        }
+        return;
+      }
+      confirmedQuarantined.add(mediaId);
+      quarantineFailures.delete(mediaId);
+    } catch (err) {
+      if (!confirmedQuarantined.has(mediaId)) {
+        quarantineFailures.set(mediaId, {
+          mediaId,
+          reason: err instanceof Error ? err.message : 'quarantine_update_failed',
+        });
+      }
+    }
+  };
 
   const restoreReport = await restoreCloudBackupWithoutSource({
     snapshot: input.snapshot,
@@ -133,10 +175,7 @@ export async function executeRestoreWithCapturedBase(input: {
       });
     },
     markMediaFailed: async ({ mediaId }) => {
-      await input.contentStore.updateMediaStatus({
-        id: mediaId,
-        status: 'QUARANTINED',
-      });
+      await quarantineMedia(mediaId);
     },
   });
 
@@ -148,7 +187,8 @@ export async function executeRestoreWithCapturedBase(input: {
       startingDraftRevisionId,
       currentRevisionId: null,
       createdMediaIds,
-      quarantinedMediaIds: [],
+      quarantinedMediaIds: Array.from(confirmedQuarantined),
+      quarantineFailures: Array.from(quarantineFailures.values()),
       runOwnedStorageKeys,
       failures: restoreReport.failures,
       elapsedMs: Date.now() - startMs,
@@ -167,15 +207,9 @@ export async function executeRestoreWithCapturedBase(input: {
   });
 
   if (imported.conflict) {
-    // R7-03 (03): Quarantine ONLY unreferenced run-owned media records created by this interrupted restore.
-    const quarantinedMediaIds: string[] = [];
+    // R7-03 (03) + R8-02: Quarantine ONLY unreferenced run-owned media records created by this interrupted restore.
     for (const id of createdMediaIds) {
-      await input.contentStore
-        .updateMediaStatus({ id, status: 'QUARANTINED' })
-        .then(() => {
-          quarantinedMediaIds.push(id);
-        })
-        .catch(() => undefined);
+      await quarantineMedia(id);
     }
 
     return {
@@ -185,7 +219,8 @@ export async function executeRestoreWithCapturedBase(input: {
       startingDraftRevisionId,
       currentRevisionId: imported.currentRevisionId,
       createdMediaIds,
-      quarantinedMediaIds,
+      quarantinedMediaIds: Array.from(confirmedQuarantined),
+      quarantineFailures: Array.from(quarantineFailures.values()),
       runOwnedStorageKeys,
       failures: [],
       elapsedMs: Date.now() - startMs,

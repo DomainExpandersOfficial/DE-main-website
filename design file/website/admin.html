@@ -44,6 +44,12 @@
           </div>
         </label>
 
+        <div id="gateMfaSetupWrap" style="margin-top:14px;padding:12px;border:1px solid #d7d2be;border-radius:10px;background:#fcfbf6;" hidden>
+          <strong style="display:block;font-size:0.86rem;margin-bottom:6px;">Scan with Google Authenticator / Authy</strong>
+          <img id="gateMfaQr" alt="Authenticator QR code" style="display:block;width:180px;height:180px;margin:8px auto;background:#fff;padding:6px;border-radius:8px;" />
+          <div style="font-size:0.78rem;word-break:break-all;color:#415249;">Manual key: <code id="gateMfaSecret"></code></div>
+        </div>
+
         <label class="admin-field" for="gateTotp" id="gateTotpWrap" style="margin-top:12px;" hidden>
           <span>Authenticator Code (MFA)</span>
           <input type="text" id="gateTotp" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="6-digit code" aria-describedby="gateDesc gateError" />
@@ -67,9 +73,12 @@
         <a href="index.html" class="btn admin-btn-outline">← Back to Site</a>
       </div>
 
-      <div class="admin-gate-foot" style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+      <div class="admin-gate-foot" style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
         <span class="mono-label" id="gateSessionNote">Unauthenticated requests fail closed (HTTP 401).</span>
-        <button type="button" class="btn btn-sm admin-btn-outline" id="toggleAuthModeBtn">Use token instead</button>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button type="button" class="btn btn-sm admin-btn-outline" id="setupMfaBtn">Set up MFA</button>
+          <button type="button" class="btn btn-sm admin-btn-outline" id="toggleAuthModeBtn">Use token instead</button>
+        </div>
       </div>
     </form>
   </div>

@@ -724,12 +724,17 @@ function initGate(onUnlock: (user: StaffProfile) => void): void {
   const passwordInput = document.getElementById('gatePassword') as HTMLInputElement | null;
   const totpWrap = document.getElementById('gateTotpWrap');
   const totpInput = document.getElementById('gateTotp') as HTMLInputElement | null;
+  const mfaSetupWrap = document.getElementById('gateMfaSetupWrap');
+  const mfaQr = document.getElementById('gateMfaQr') as HTMLImageElement | null;
+  const mfaSecret = document.getElementById('gateMfaSecret');
+  const setupMfaBtn = document.getElementById('setupMfaBtn') as HTMLButtonElement | null;
   const input = document.getElementById('gateInput') as HTMLInputElement | null;
   const submit = document.getElementById('gateSubmit') as HTMLButtonElement | null;
   const err = document.getElementById('gateError');
   if (!gate || !app || !form || !input || !submit || !err) return;
 
   let usingTokenMode = false;
+  let pendingMfaFactorId: string | null = null;
 
   const showApp = (user: StaffProfile) => {
     currentStaff = user;
@@ -754,7 +759,65 @@ function initGate(onUnlock: (user: StaffProfile) => void): void {
     err.textContent = '';
     if (totpWrap) totpWrap.hidden = true;
     if (totpInput) totpInput.value = '';
+    if (mfaSetupWrap) mfaSetupWrap.hidden = true;
+    if (setupMfaBtn) setupMfaBtn.hidden = usingTokenMode;
+    pendingMfaFactorId = null;
+    submit.textContent = 'Sign In';
     (usingTokenMode ? input : emailInput)?.focus();
+  });
+
+  // Start real Supabase TOTP MFA enrollment (user enters password directly in browser).
+  setupMfaBtn?.addEventListener('click', async () => {
+    err.hidden = true;
+    const email = (emailInput?.value ?? '').trim();
+    const password = passwordInput?.value ?? '';
+    if (!email || !email.includes('@')) {
+      err.textContent = 'Enter your email first to set up MFA.';
+      err.hidden = false;
+      emailInput?.focus();
+      return;
+    }
+    if (!password) {
+      err.textContent = 'Enter your password first to set up MFA.';
+      err.hidden = false;
+      passwordInput?.focus();
+      return;
+    }
+
+    setupMfaBtn.disabled = true;
+    const prevText = setupMfaBtn.textContent;
+    setupMfaBtn.textContent = 'Starting…';
+    try {
+      const enrolled = await apiRequest<{
+        factorId: string;
+        qrCode: string;
+        secret: string;
+        uri: string;
+      }>('/auth/mfa/enroll', {
+        method: 'POST',
+        body: { email, password },
+      });
+      pendingMfaFactorId = enrolled.factorId;
+      if (mfaQr) {
+        mfaQr.src = enrolled.qrCode.startsWith('data:image/')
+          ? enrolled.qrCode
+          : `data:image/svg+xml;charset=utf-8,${encodeURIComponent(enrolled.qrCode)}`;
+      }
+      if (mfaSecret) mfaSecret.textContent = enrolled.secret;
+      if (mfaSetupWrap) mfaSetupWrap.hidden = false;
+      if (totpWrap) totpWrap.hidden = false;
+      submit.textContent = 'Verify MFA & Sign In';
+      err.textContent = 'Scan the QR code in Google Authenticator / Authy, then enter the 6-digit code.';
+      err.hidden = false;
+      totpInput?.focus();
+    } catch (error) {
+      err.textContent =
+        error instanceof ApiError ? error.message : 'Unable to start MFA setup.';
+      err.hidden = false;
+    } finally {
+      setupMfaBtn.disabled = false;
+      setupMfaBtn.textContent = prevText ?? 'Set up MFA';
+    }
   });
 
   // Show / Hide password toggle (accessible)
@@ -840,6 +903,29 @@ function initGate(onUnlock: (user: StaffProfile) => void): void {
         err.hidden = false;
         passwordInput?.setAttribute('aria-invalid', 'true');
         passwordInput?.focus();
+        return;
+      }
+
+      if (pendingMfaFactorId) {
+        if (!/^[0-9]{6}$/.test(totpCode)) {
+          err.textContent = 'Enter the 6-digit code from your authenticator app to finish MFA setup.';
+          err.hidden = false;
+          totpInput?.setAttribute('aria-invalid', 'true');
+          totpInput?.focus();
+          return;
+        }
+        const verified = await apiRequest<MeResponse>('/auth/mfa/verify', {
+          method: 'POST',
+          body: { email, password, factorId: pendingMfaFactorId, totpCode },
+        });
+        pendingMfaFactorId = null;
+        if (mfaSetupWrap) mfaSetupWrap.hidden = true;
+        if (passwordInput) passwordInput.value = '';
+        if (totpInput) totpInput.value = '';
+        if (totpWrap) totpWrap.hidden = true;
+        submit.textContent = 'Sign In';
+        showApp(verified.user);
+        showToast('Authenticator MFA enabled and verified (AAL2).');
         return;
       }
 

@@ -470,3 +470,104 @@ test('POST /api/v1/auth/login: password auth, sales login without MFA, owner AAL
     await app.close();
   }
 });
+
+test('POST /api/v1/auth/mfa/enroll and /verify: blocks overwrite of verified factor, completes real AAL2 enrollment, sets mfaEnabled', async () => {
+  const users = [
+    {
+      id: 'u-enroll',
+      authProviderSub: 'sub-enroll',
+      email: 'enroll@de.test',
+      displayName: 'Enroll User',
+      status: 'ACTIVE',
+      mfaEnabled: false,
+      sessionVersion: 1,
+      roles: ['editor', 'sales'],
+      orgIds: [],
+      assignedProjectIds: [],
+    },
+  ];
+  let factorVerified = false;
+  const store = createMemoryStore(users);
+  const env = {
+    ...makeEnv(),
+    SUPABASE_URL: 'https://demo.supabase.co',
+    SUPABASE_ANON_KEY: 'anon-key-123456',
+  };
+  const verifier = {
+    async verifyToken(tok) {
+      if (tok === 'tok-aal1') return { sub: 'sub-enroll', email: 'enroll@de.test', mfaVerified: false };
+      if (tok === 'tok-aal2') return { sub: 'sub-enroll', email: 'enroll@de.test', mfaVerified: true };
+      return null;
+    },
+  };
+  const authFetchImpl = async (url, init) => {
+    const u = String(url);
+    if (u.includes('/token?grant_type=password')) {
+      return new Response(JSON.stringify({ access_token: 'tok-aal1' }), { status: 200 });
+    }
+    if (u.endsWith('/auth/v1/user')) {
+      return new Response(
+        JSON.stringify({
+          factors: factorVerified ? [{ id: 'fac-new', factor_type: 'totp', status: 'verified' }] : [],
+        }),
+        { status: 200 }
+      );
+    }
+    if (u.endsWith('/auth/v1/factors') && init?.method === 'POST') {
+      return new Response(
+        JSON.stringify({
+          id: 'fac-new',
+          totp: {
+            qr_code: '<svg xmlns="http://www.w3.org/2000/svg"></svg>',
+            secret: 'JBSWY3DPEHPK3PXP',
+            uri: 'otpauth://totp/DomainExpanders:enroll@de.test?secret=JBSWY3DPEHPK3PXP',
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    if (u.includes('/factors/fac-new/challenge')) {
+      return new Response(JSON.stringify({ id: 'chal-new' }), { status: 200 });
+    }
+    if (u.includes('/factors/fac-new/verify')) {
+      const body = JSON.parse(String(init.body));
+      if (body.code === '654321') {
+        factorVerified = true;
+        return new Response(JSON.stringify({ access_token: 'tok-aal2' }), { status: 200 });
+      }
+      return new Response('{}', { status: 400 });
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  const app = await buildApp({ env, readinessCheck: async () => {}, identityStore: store, authVerifier: verifier, authFetchImpl });
+  try {
+    const enrolled = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/mfa/enroll',
+      payload: { email: 'enroll@de.test', password: 'correct-pass' },
+    });
+    assert.equal(enrolled.statusCode, 200);
+    assert.equal(enrolled.json().factorId, 'fac-new');
+    assert.equal(enrolled.json().secret, 'JBSWY3DPEHPK3PXP');
+
+    const verified = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/mfa/verify',
+      payload: { email: 'enroll@de.test', password: 'correct-pass', factorId: 'fac-new', totpCode: '654321' },
+    });
+    assert.equal(verified.statusCode, 201);
+    assert.equal(verified.json().user.mfaEnabled, true);
+    assert.ok(parseCookies(verified).de_session);
+
+    // Once verified, /enroll MUST fail closed with 409 so password alone cannot overwrite MFA
+    const blocked = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/mfa/enroll',
+      payload: { email: 'enroll@de.test', password: 'correct-pass' },
+    });
+    assert.equal(blocked.statusCode, 409);
+  } finally {
+    await app.close();
+  }
+});

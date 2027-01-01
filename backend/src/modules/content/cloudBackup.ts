@@ -564,12 +564,58 @@ export interface PersistentBackupRecord {
   location: string;
 }
 
+const STRICT_ISO_TIMESTAMP_RE =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?(Z|([+-])(\d{2}):(\d{2}))$/;
+
+/**
+ * R8-01: Strict ISO-8601 timestamp parser for retention pruning.
+ * Rejects missing, blank, non-string, malformed, and impossible calendar dates
+ * (such as 2026-02-30) that Date.parse/Date.UTC would otherwise normalize silently.
+ */
+export function parseStrictIsoTimestampMs(value: unknown): number | null {
+  if (typeof value !== 'string' || value.length === 0 || value.trim() !== value) {
+    return null;
+  }
+  const match = STRICT_ISO_TIMESTAMP_RE.exec(value);
+  if (!match) return null;
+
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  const tzSign = match[9];
+  const tzHour = match[10] ? Number(match[10]) : 0;
+  const tzMinute = match[11] ? Number(match[11]) : 0;
+
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  if (hour > 23 || minute > 59 || second > 59) return null;
+  if (tzSign && (tzHour > 23 || tzMinute > 59)) return null;
+
+  const calendarCheck = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  if (
+    calendarCheck.getUTCFullYear() !== year ||
+    calendarCheck.getUTCMonth() !== month - 1 ||
+    calendarCheck.getUTCDate() !== day ||
+    calendarCheck.getUTCHours() !== hour ||
+    calendarCheck.getUTCMinutes() !== minute ||
+    calendarCheck.getUTCSeconds() !== second
+  ) {
+    return null;
+  }
+
+  const parsedMs = Date.parse(value);
+  return Number.isFinite(parsedMs) ? parsedMs : null;
+}
+
 export interface PruningInterruption {
-  reason: 'lease_lost' | 'lease_lost_before_ledger' | 'fs_error';
+  reason: 'lease_lost' | 'lease_lost_before_ledger' | 'fs_error' | 'invalid_timestamp';
   runId: string;
   removedFiles: string[];
   leftoverLedgerEntry: string | null;
   error?: string;
+  invalidRunIds?: string[];
 }
 
 export interface PersistentBackupCycleResult {
@@ -1309,19 +1355,55 @@ export async function runPersistentBackupCycle(input: {
         if (rec) allRecords.push(rec);
       }
 
-      const completeDesc = allRecords
-        .filter((r) => r.status === 'complete')
-        .sort((a, b) => Date.parse(b.finishedAt) - Date.parse(a.finishedAt));
+      // R8-01 (02, 03): Validate EVERY complete record's finishedAt strictly BEFORE sorting,
+      // choosing protected runs, or deleting ANY file. Never substitute 0 for a missing date.
+      const completeCandidates: { rec: PersistentBackupRecord; finishedAtMs: number }[] = [];
+      const invalidRunIds: string[] = [];
+      for (const rec of allRecords) {
+        if (rec.status !== 'complete') continue;
+        const finishedAtMs = parseStrictIsoTimestampMs(rec.finishedAt);
+        if (finishedAtMs === null) {
+          invalidRunIds.push(typeof rec.runId === 'string' && rec.runId.length > 0 ? rec.runId : 'unknown');
+        } else {
+          completeCandidates.push({ rec, finishedAtMs });
+        }
+      }
+
+      if (invalidRunIds.length > 0) {
+        return {
+          status: 'incomplete',
+          cycleId,
+          startedAt,
+          finishedAt: nowFn().toISOString(),
+          records,
+          alertSent,
+          alertError,
+          prunedRunIds: [],
+          latestVerifiedRunIds,
+          recoveredFromOwnerToken: lockResult.recoveredFromOwnerToken,
+          pruningInterrupted: true,
+          pruningInterruption: {
+            reason: 'invalid_timestamp',
+            runId: invalidRunIds[0],
+            invalidRunIds,
+            removedFiles: [],
+            leftoverLedgerEntry: null,
+            error: `Retention pruning aborted due to invalid finishedAt timestamp on run(s): ${invalidRunIds.join(', ')}.`,
+          },
+        };
+      }
+
+      const completeDesc = completeCandidates.sort((a, b) => b.finishedAtMs - a.finishedAtMs);
       for (const keep of completeDesc.slice(0, minCompleteToKeep)) {
-        protectedSet.add(keep.runId);
+        protectedSet.add(keep.rec.runId);
       }
 
       let pruningInterrupted = false;
       let pruningInterruption: PruningInterruption | undefined;
 
-      for (const rec of completeDesc) {
+      for (const { rec, finishedAtMs } of completeDesc) {
         if (protectedSet.has(rec.runId)) continue;
-        if (Date.parse(rec.finishedAt) >= cutoffMs) continue;
+        if (finishedAtMs >= cutoffMs) continue;
 
         if (input.onBeforePruneRun) {
           await input.onBeforePruneRun({ ownerToken, runId: rec.runId, rootDir });
@@ -1331,7 +1413,7 @@ export async function runPersistentBackupCycle(input: {
         let snapshotRemoved = false;
         let snapFsError: string | null = null;
         const snapStep = await withVerifiedBackupLock(rootDir, ownerToken, nowFn, async () => {
-          if (protectedSet.has(rec.runId) || Date.parse(rec.finishedAt) >= cutoffMs) return;
+          if (protectedSet.has(rec.runId) || finishedAtMs >= cutoffMs) return;
           try {
             await fs.rm(path.join(rootDir, rec.snapshotKey), { force: true });
             snapshotRemoved = true;

@@ -1117,3 +1117,212 @@ test('R7-01: snapshot pruning stops immediately after lease expiry (with and wit
     await fs.rm(backupDir, { recursive: true, force: true });
   }
 });
+
+test('R8-01: invalid/missing finishedAt timestamps abort retention before any deletion across Cases A-D', async () => {
+  const noopSource = { async readObjectForInspection() { return null; } };
+  const currentRev = {
+    ...makeRevision(),
+    id: 'rev-r8-01',
+    revisionNumber: 20,
+    status: 'PUBLISHED',
+    content: { ...makeRevision().content, team: [], projects: [] },
+  };
+  const nowIso = '2027-01-01T12:00:00.000Z';
+  const t0 = Date.parse(nowIso);
+  const cutoffMs = t0 - 30 * 24 * 60 * 60 * 1000;
+
+  async function seedRun(backupDir, runId, finishedAtField, overridePresent = true) {
+    const snapshotsDir = path.join(backupDir, 'snapshots');
+    const runsDir = path.join(backupDir, 'runs');
+    await fs.mkdir(snapshotsDir, { recursive: true });
+    await fs.mkdir(runsDir, { recursive: true });
+    const snapBytes = JSON.stringify({ runId, schemaVersion: 1 });
+    await fs.writeFile(path.join(snapshotsDir, `${runId}.json`), snapBytes, 'utf8');
+    const rec = {
+      cycleId: `cyc-${runId}`,
+      runId,
+      target: 'active',
+      status: 'complete',
+      startedAt: '2026-10-01T00:00:00.000Z',
+      elapsedMs: 1,
+      expectedUniqueAssets: 0,
+      copiedUniqueAssets: 0,
+      totalReferences: 0,
+      failedKeys: [],
+      snapshotKey: `snapshots/${runId}.json`,
+      location: backupDir,
+    };
+    if (overridePresent) rec.finishedAt = finishedAtField;
+    const ledgerBytes = JSON.stringify(rec);
+    await fs.writeFile(path.join(runsDir, `${runId}.json`), ledgerBytes, 'utf8');
+    return { snapBytes, ledgerBytes };
+  }
+
+  async function snapshotInventory(backupDir, runIds) {
+    const map = {};
+    for (const id of runIds) {
+      map[id] = {
+        snap: await fs.readFile(path.join(backupDir, 'snapshots', `${id}.json`), 'utf8'),
+        ledger: await fs.readFile(path.join(backupDir, 'runs', `${id}.json`), 'utf8'),
+      };
+    }
+    return map;
+  }
+
+  // Case A: malformed, missing, null, blank, non-string, invalid-date, and impossible calendar date
+  const badValues = [
+    { label: 'missing', present: false, value: undefined },
+    { label: 'null', present: true, value: null },
+    { label: 'blank', present: true, value: '   ' },
+    { label: 'non-string', present: true, value: 12345 },
+    { label: 'invalid-date', present: true, value: 'invalid-date' },
+    { label: 'impossible-calendar', present: true, value: '2026-02-30T00:00:00.000Z' },
+  ];
+
+  for (const bad of badValues) {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), `de-r8-01-a-${bad.label}-`));
+    try {
+      await seedRun(dir, 'bad-1', bad.value, bad.present);
+      await seedRun(dir, 'bad-2', 'invalid-date', true);
+      const before = await snapshotInventory(dir, ['bad-1', 'bad-2']);
+
+      const res = await runPersistentBackupCycle({
+        storeRootDir: dir,
+        activeRevision: currentRev,
+        draftRevision: null,
+        allMedia: [],
+        sourceStorage: noopSource,
+        retentionDays: 30,
+        minCompleteToKeep: 1,
+        leaseMs: 60_000,
+        heartbeatIntervalMs: 0,
+        now: () => new Date(t0),
+      });
+
+      assert.equal(res.status, 'incomplete', `Case A (${bad.label}): status must be incomplete`);
+      assert.equal(res.pruningInterrupted, true, `Case A (${bad.label}): pruningInterrupted must be true`);
+      assert.equal(res.pruningInterruption?.reason, 'invalid_timestamp', `Case A (${bad.label}): reason`);
+      assert.equal(res.prunedRunIds.length, 0, `Case A (${bad.label}): zero pruned`);
+      assert.ok(res.pruningInterruption?.invalidRunIds?.includes('bad-1'), `Case A (${bad.label}): reports bad-1`);
+      assert.ok(res.pruningInterruption?.invalidRunIds?.includes('bad-2'), `Case A (${bad.label}): reports bad-2`);
+      // New verified backup index still published safely
+      assert.ok(res.latestVerifiedRunIds.length >= 1);
+      const after = await snapshotInventory(dir, ['bad-1', 'bad-2']);
+      assert.deepEqual(after, before, `Case A (${bad.label}): historical files untouched`);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  // Case B: mixed valid expired + invalid + protected recent (invalid FIRST and LAST)
+  for (const order of ['first', 'last']) {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), `de-r8-01-b-${order}-`));
+    try {
+      const idExpired = order === 'first' ? 'z-valid-expired' : 'a-valid-expired';
+      const idInvalid = order === 'first' ? 'a-invalid-run' : 'z-invalid-run';
+      const idRecent = 'm-valid-recent';
+      await seedRun(dir, idExpired, '2026-10-01T00:00:00.000Z');
+      await seedRun(dir, idInvalid, 'invalid-date');
+      await seedRun(dir, idRecent, new Date(t0 - 1_000).toISOString());
+      const before = await snapshotInventory(dir, [idExpired, idInvalid, idRecent]);
+
+      const res = await runPersistentBackupCycle({
+        storeRootDir: dir,
+        activeRevision: currentRev,
+        draftRevision: null,
+        allMedia: [],
+        sourceStorage: noopSource,
+        retentionDays: 30,
+        minCompleteToKeep: 1,
+        leaseMs: 60_000,
+        heartbeatIntervalMs: 0,
+        now: () => new Date(t0),
+      });
+
+      assert.equal(res.status, 'incomplete', `Case B (${order}): must stop before any deletion`);
+      assert.equal(res.pruningInterruption?.reason, 'invalid_timestamp');
+      assert.equal(res.prunedRunIds.length, 0);
+      assert.deepEqual(await snapshotInventory(dir, [idExpired, idInvalid, idRecent]), before);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  // Case C: cutoff boundary (-1ms, exact, +1ms) and min-retention pinning
+  const dirC = await fs.mkdtemp(path.join(os.tmpdir(), 'de-r8-01-c-'));
+  try {
+    await seedRun(dirC, 'before-cutoff', new Date(cutoffMs - 1).toISOString());
+    await seedRun(dirC, 'at-cutoff', new Date(cutoffMs).toISOString());
+    await seedRun(dirC, 'after-cutoff', new Date(cutoffMs + 1).toISOString());
+
+    const resC = await runPersistentBackupCycle({
+      storeRootDir: dirC,
+      activeRevision: currentRev,
+      draftRevision: null,
+      allMedia: [],
+      sourceStorage: noopSource,
+      retentionDays: 30,
+      minCompleteToKeep: 1,
+      leaseMs: 60_000,
+      heartbeatIntervalMs: 0,
+      now: () => new Date(t0),
+    });
+
+    assert.equal(resC.status, 'complete');
+    assert.deepEqual(resC.prunedRunIds, ['before-cutoff']);
+    assert.ok(await fs.stat(path.join(dirC, 'snapshots', 'at-cutoff.json')));
+    assert.ok(await fs.stat(path.join(dirC, 'snapshots', 'after-cutoff.json')));
+
+    // Case D: repair invalid fixture -> rerun prunes expected set; second pass removes nothing further
+    await seedRun(dirC, 'repair-me', 'invalid-date');
+    const blocked = await runPersistentBackupCycle({
+      storeRootDir: dirC,
+      activeRevision: currentRev,
+      draftRevision: null,
+      allMedia: [],
+      sourceStorage: noopSource,
+      retentionDays: 30,
+      minCompleteToKeep: 1,
+      leaseMs: 60_000,
+      heartbeatIntervalMs: 0,
+      now: () => new Date(t0),
+    });
+    assert.equal(blocked.status, 'incomplete');
+    assert.equal(blocked.pruningInterruption?.reason, 'invalid_timestamp');
+    assert.equal(blocked.prunedRunIds.length, 0);
+
+    // Repair only the disposable fixture ledger timestamp to known expired date
+    await seedRun(dirC, 'repair-me', '2026-10-01T00:00:00.000Z');
+    const repaired = await runPersistentBackupCycle({
+      storeRootDir: dirC,
+      activeRevision: currentRev,
+      draftRevision: null,
+      allMedia: [],
+      sourceStorage: noopSource,
+      retentionDays: 30,
+      minCompleteToKeep: 1,
+      leaseMs: 60_000,
+      heartbeatIntervalMs: 0,
+      now: () => new Date(t0),
+    });
+    assert.equal(repaired.status, 'complete');
+    assert.deepEqual(repaired.prunedRunIds, ['repair-me']);
+
+    const secondPass = await runPersistentBackupCycle({
+      storeRootDir: dirC,
+      activeRevision: currentRev,
+      draftRevision: null,
+      allMedia: [],
+      sourceStorage: noopSource,
+      retentionDays: 30,
+      minCompleteToKeep: 1,
+      leaseMs: 60_000,
+      heartbeatIntervalMs: 0,
+      now: () => new Date(t0),
+    });
+    assert.equal(secondPass.status, 'complete');
+    assert.equal(secondPass.prunedRunIds.length, 0);
+  } finally {
+    await fs.rm(dirC, { recursive: true, force: true });
+  }
+});

@@ -1,3 +1,10 @@
+import {
+  parseDatabaseTargetIdentity,
+  parseSupabaseStorageIdentity,
+  type DatabaseTargetIdentity,
+  type SupabaseStorageIdentity,
+} from './targetIdentity.js';
+
 export const REQUIRED_STAGING_CHECK_IDS = [
   '4.1-api-readiness',
   '4.3-storage',
@@ -52,6 +59,118 @@ export function validateStagingTarget(input: {
     }
   }
   return { ok: true };
+}
+
+export interface StagingDestinationPolicy {
+  nodeEnv: string;
+  databaseUrl: string | null | undefined;
+  supabaseUrl: string | null | undefined;
+  publicBucket: string | null | undefined;
+  privateBucket: string | null | undefined;
+  approvedDbHost: string | null | undefined;
+  approvedDbName: string | null | undefined;
+  approvedDbTenantRef?: string | null | undefined;
+  approvedSupabaseRef: string | null | undefined;
+  approvedPublicBucket: string | null | undefined;
+  approvedPrivateBucket: string | null | undefined;
+}
+
+export type StagingDestinationCheckResult =
+  | {
+      ok: true;
+      database: DatabaseTargetIdentity;
+      storage: SupabaseStorageIdentity;
+      buckets: { publicBucket: string; privateBucket: string };
+    }
+  | { ok: false; reason: string };
+
+/**
+ * R6-03: Validates resolved database & storage identities against an explicit staging allowlist
+ * BEFORE any side effect (lead insert, upload, job claim, email send).
+ * A development NODE_ENV label or approved recipient alone NEVER establishes isolation.
+ */
+export function validateStagingDestinations(
+  input: StagingDestinationPolicy
+): StagingDestinationCheckResult {
+  if (input.nodeEnv === 'production') {
+    return { ok: false, reason: 'Refusing to run staging verification against NODE_ENV=production.' };
+  }
+
+  const approvedDbHost = (input.approvedDbHost ?? '').trim().toLowerCase();
+  const approvedDbName = (input.approvedDbName ?? '').trim().toLowerCase();
+  const approvedDbTenantRef = (input.approvedDbTenantRef ?? '').trim().toLowerCase() || null;
+  const approvedSupabaseRef = (input.approvedSupabaseRef ?? '').trim().toLowerCase();
+  const approvedPublic = (input.approvedPublicBucket ?? '').trim();
+  const approvedPrivate = (input.approvedPrivateBucket ?? '').trim();
+
+  if (!approvedDbHost || !approvedDbName || !approvedSupabaseRef || !approvedPublic || !approvedPrivate) {
+    return {
+      ok: false,
+      reason:
+        'Missing explicit staging destination allowlist (STAGING_EXPECTED_DB_HOST, STAGING_EXPECTED_DB_NAME, STAGING_EXPECTED_SUPABASE_REF, STAGING_EXPECTED_PUBLIC_BUCKET, STAGING_EXPECTED_PRIVATE_BUCKET).',
+    };
+  }
+
+  if (approvedPublic === approvedPrivate) {
+    return { ok: false, reason: 'Approved public and private buckets must be distinct.' };
+  }
+
+  const dbRes = parseDatabaseTargetIdentity(input.databaseUrl);
+  if (!dbRes.ok) return dbRes;
+  const db = dbRes.value;
+
+  const storageRes = parseSupabaseStorageIdentity(input.supabaseUrl);
+  if (!storageRes.ok) return storageRes;
+  const storage = storageRes.value;
+
+  if (db.isSharedPooler && !approvedDbTenantRef) {
+    return {
+      ok: false,
+      reason:
+        'Shared Supabase pooler host requires explicit STAGING_EXPECTED_DB_TENANT_REF to prevent cross-tenant writes.',
+    };
+  }
+
+  if (db.host !== approvedDbHost || db.database !== approvedDbName) {
+    return {
+      ok: false,
+      reason: `Database destination mismatch (resolved ${db.redactedAlias}, not matching approved staging DB).`,
+    };
+  }
+
+  if (approvedDbTenantRef && db.tenantRef !== approvedDbTenantRef) {
+    return {
+      ok: false,
+      reason: `Database tenant mismatch on ${db.host} (resolved ${db.redactedAlias}, expected ref=${approvedDbTenantRef}).`,
+    };
+  }
+
+  const resolvedStorageRef = storage.projectRef ?? storage.host;
+  if (resolvedStorageRef !== approvedSupabaseRef) {
+    return {
+      ok: false,
+      reason: `Storage project mismatch (resolved ${storage.redactedAlias}, expected ref=${approvedSupabaseRef}).`,
+    };
+  }
+
+  const publicBucket = (input.publicBucket ?? '').trim();
+  const privateBucket = (input.privateBucket ?? '').trim();
+  if (!publicBucket || !privateBucket || publicBucket === privateBucket) {
+    return { ok: false, reason: 'Configured public and private buckets must be present and distinct.' };
+  }
+  if (publicBucket !== approvedPublic || privateBucket !== approvedPrivate) {
+    return {
+      ok: false,
+      reason: 'Configured storage bucket names do not match the approved staging allowlist.',
+    };
+  }
+
+  return {
+    ok: true,
+    database: db,
+    storage,
+    buckets: { publicBucket, privateBucket },
+  };
 }
 
 /**

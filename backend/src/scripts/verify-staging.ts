@@ -11,6 +11,7 @@ import {
   evaluateStagingExitCode,
   maskEmailForLog,
   REQUIRED_STAGING_CHECK_IDS,
+  validateStagingDestinations,
   validateStagingTarget,
 } from '../modules/jobs/stagingGuard.js';
 import { createPrismaLeadsStore } from '../modules/leads/prismaStore.js';
@@ -70,6 +71,25 @@ async function main() {
   });
   if (!targetValidation.ok) {
     throw new Error(targetValidation.reason);
+  }
+
+  // R6-03: Verify resolved DB + Storage project identities against explicit staging allowlist
+  // BEFORE creating Prisma clients, Fastify app, leads, objects, jobs, or emails.
+  const destValidation = validateStagingDestinations({
+    nodeEnv: env.NODE_ENV,
+    databaseUrl: env.DATABASE_URL,
+    supabaseUrl: env.SUPABASE_URL ?? null,
+    publicBucket: env.SUPABASE_STORAGE_PUBLIC_BUCKET,
+    privateBucket: env.SUPABASE_STORAGE_PRIVATE_BUCKET,
+    approvedDbHost: process.env.STAGING_EXPECTED_DB_HOST ?? null,
+    approvedDbName: process.env.STAGING_EXPECTED_DB_NAME ?? null,
+    approvedDbTenantRef: process.env.STAGING_EXPECTED_DB_TENANT_REF ?? null,
+    approvedSupabaseRef: process.env.STAGING_EXPECTED_SUPABASE_REF ?? null,
+    approvedPublicBucket: process.env.STAGING_EXPECTED_PUBLIC_BUCKET ?? null,
+    approvedPrivateBucket: process.env.STAGING_EXPECTED_PRIVATE_BUCKET ?? null,
+  });
+  if (!destValidation.ok) {
+    throw new Error(destValidation.reason);
   }
 
   const runId = `t04-${crypto.randomUUID().slice(0, 8)}`;
@@ -543,6 +563,12 @@ async function main() {
       runId,
       executedAt: new Date().toISOString(),
       environment: env.NODE_ENV,
+      targetAliases: {
+        database: destValidation.database.redactedAlias,
+        storage: destValidation.storage.redactedAlias,
+        publicBucket: destValidation.buckets.publicBucket,
+        privateBucket: destValidation.buckets.privateBucket,
+      },
       requiredCheckIds: REQUIRED_STAGING_CHECK_IDS,
       checks,
       cleanup: {

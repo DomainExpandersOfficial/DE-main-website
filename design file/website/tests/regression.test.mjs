@@ -139,7 +139,8 @@ test('A1 / BUG-02 & BUG-03: admin.ts loads server draft, blocks publish while di
   assert.doesNotMatch(admin, /let state:\s*CmsState\s*=\s*loadCmsState\(\)/);
   assert.match(admin, /fetchAdminDraftSite\(\)/);
   assert.match(admin, /new TabEditTracker\(\)/);
-  assert.match(admin, /threeWayMergeCollection\(/);
+  assert.match(admin, /reconcileAllCollections\(/);
+  assert.match(admin, /applyReconciliationDecisions\(/);
   assert.match(admin, /parseAndValidateImportArchive\(/);
   assert.match(admin, /\/admin\/revisions\/import/);
   assert.match(admin, /editTracker\.dirtyCount\(\) > 0/);

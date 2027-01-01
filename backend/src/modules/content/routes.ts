@@ -288,6 +288,36 @@ export async function registerContentRoutes(
         changeSummary: z.string().trim().max(240).optional(),
       });
       const body = importBodySchema.parse(request.body);
+
+      // R3-03 (2D): Server-side duplicate-ID and READY media reference validation before draft write.
+      for (const col of COLLECTION_KEYS) {
+        const seen = new Set<string>();
+        const list = body.content[col] as ({ id: string } & Record<string, unknown>)[];
+        for (const item of list) {
+          if (seen.has(item.id)) {
+            throw new AppError(422, 'VALIDATION_ERROR', `Duplicate ID "${item.id}" in ${col}.`);
+          }
+          seen.add(item.id);
+        }
+      }
+      const mediaRefs: { col: 'team' | 'projects'; id: string; mediaId: string }[] = [];
+      for (const m of body.content.team) {
+        if (m.mediaId) mediaRefs.push({ col: 'team', id: m.id, mediaId: m.mediaId });
+      }
+      for (const p of body.content.projects) {
+        if (p.mediaId) mediaRefs.push({ col: 'projects', id: p.id, mediaId: p.mediaId });
+      }
+      for (const ref of mediaRefs) {
+        const asset = await contentStore.findMediaById(ref.mediaId);
+        if (!asset || asset.status !== 'READY') {
+          throw new AppError(
+            422,
+            'VALIDATION_ERROR',
+            `Referenced media "${ref.mediaId}" for ${ref.col}.${ref.id} is missing or not ready.`
+          );
+        }
+      }
+
       const result = await contentStore.importDraftRevision({
         siteKey,
         content: body.content,

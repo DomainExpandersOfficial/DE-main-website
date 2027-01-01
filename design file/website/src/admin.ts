@@ -18,11 +18,17 @@ import { createLeadsInbox, type LeadsInboxHandle } from './features/leads';
 import type { ServiceItem } from './types';
 import { ApiError, apiRequest, setUnauthorizedHandler } from './utils/api';
 import {
+  applyReconciliationDecisions,
+  conflictKey,
   parseAndValidateImportArchive,
+  reconcileAllCollections,
+  rewriteContentWithRestoredMedia,
   TabEditTracker,
-  threeWayMergeCollection,
+  type CollectionName,
   type GenericItem,
   type MergeConflict,
+  type MultiCollectionReconcileResult,
+  type TabBaselineEntry,
 } from './utils/editorialIntegrity';
 import { blobToBase64, sha256BlobHex, uploadPublicImage } from './utils/media';
 import { escapeHtml, showToast } from './utils/ui';
@@ -51,16 +57,24 @@ let state: CmsState = getDefaultCmsState();
 let activeTab: TabKey = 'services';
 let dirty = false;
 const editTracker = new TabEditTracker();
-const tabBaseline = new Map<TabKey, GenericItem[]>();
+const tabBaseline = new Map<TabKey, TabBaselineEntry>();
+let pendingReconcile: MultiCollectionReconcileResult | null = null;
+let pendingServerSnapshot: { content: CmsState; revisionId: string | null; revisionNumber: number | null } | null = null;
 let savingInFlight = false;
+let reconcilingConflict = false;
+let restoringImport = false;
 let draftLoading = false;
 let draftLoadFailed = false;
 let draftLoadedForUserId: string | null = null;
 let activeRevisionId: string | null = null;
 
-function captureBaselinesFromState(src: CmsState): void {
+function captureBaselinesFromState(src: CmsState, revisionId: string | null): void {
   (Object.keys(TAB_META) as TabKey[]).forEach((key) => {
-    tabBaseline.set(key, structuredClone(src[key]) as unknown as GenericItem[]);
+    tabBaseline.set(key, {
+      items: structuredClone(src[key]) as unknown as GenericItem[],
+      revisionId,
+      editVersion: editTracker.getVersion(key),
+    });
   });
 }
 
@@ -110,16 +124,22 @@ function syncActionButtons(): void {
   const saveBtn = document.getElementById('saveAllBtn') as HTMLButtonElement | null;
   const addBtn = document.getElementById('addItemBtn') as HTMLButtonElement | null;
   const publishBtn = document.getElementById('publishDraftBtn') as HTMLButtonElement | null;
-  const locked = draftLoading || draftLoadFailed || savingInFlight;
+  const hasUnresolvedConflict = pendingReconcile !== null;
+  const locked = draftLoading || draftLoadFailed || savingInFlight || reconcilingConflict || restoringImport;
 
-  if (saveBtn) saveBtn.disabled = locked;
+  // Block Save while saving, reconciling, restoring, or unresolved conflict remains (R3-01, 1D, 1H).
+  if (saveBtn) saveBtn.disabled = locked || hasUnresolvedConflict;
   if (addBtn) addBtn.disabled = locked;
   if (publishBtn) {
     const canPublish = Boolean(currentStaff?.permissions.includes('cms:publish'));
     publishBtn.hidden = !canPublish;
-    // Block publishing while any collection has unsaved edits or save is in flight (NEW-02, A1.8).
-    publishBtn.disabled = locked || editTracker.dirtyCount() > 0 || !currentDraftRevisionId;
-    publishBtn.title = editTracker.dirtyCount() > 0 ? 'Save all edited tabs before publishing.' : '';
+    // Block publishing while any collection has unsaved edits, save/merge/restore is pending, or conflicts exist (NEW-02, R3-01).
+    publishBtn.disabled = locked || hasUnresolvedConflict || editTracker.dirtyCount() > 0 || !currentDraftRevisionId;
+    publishBtn.title = hasUnresolvedConflict
+      ? 'Resolve all pending conflicts before publishing.'
+      : editTracker.dirtyCount() > 0
+        ? 'Save all edited tabs before publishing.'
+        : '';
   }
 }
 
@@ -758,6 +778,9 @@ async function loadServerDraft(user: StaffProfile, forceReload = false): Promise
   if (draftLoadedForUserId && draftLoadedForUserId !== user.id) {
     editTracker.resetAll();
     tabBaseline.clear();
+    pendingReconcile = null;
+    pendingServerSnapshot = null;
+    reconcilingConflict = false;
     dirty = false;
     currentDraftRevisionId = null;
     activeRevisionId = null;
@@ -802,8 +825,10 @@ async function loadServerDraft(user: StaffProfile, forceReload = false): Promise
     }
 
     editTracker.resetAll();
+    pendingReconcile = null;
+    pendingServerSnapshot = null;
     dirty = false;
-    captureBaselinesFromState(state);
+    captureBaselinesFromState(state, currentDraftRevisionId);
     updateCounts();
     renderEditor();
   } catch (error) {
@@ -967,22 +992,35 @@ function startCms(user: StaffProfile): void {
 
 function renderConflictSummary(conflicts: MergeConflict[]): string {
   return conflicts
-    .map((c, idx) => {
+    .map((c) => {
+      const key = escapeHtml(conflictKey(c));
+      const scope = c.collection ? `${c.collection}` : 'collection';
+      if (c.kind === 'order') {
+        return `<li style="margin-bottom:6px;">
+          <strong>${escapeHtml(scope)} list order</strong>
+          — Yours: <code>${escapeHtml(c.localOrder.join(', '))}</code>
+          | Server: <code>${escapeHtml(c.serverOrder.join(', '))}</code>
+          <select data-conflict-choice="${key}" style="margin-left:6px;padding:2px 6px;">
+            <option value="local">Use My Order</option>
+            <option value="server">Use Server Order</option>
+          </select>
+        </li>`;
+      }
       if (c.kind === 'delete_vs_edit') {
         return `<li style="margin-bottom:6px;">
-          <strong>${escapeHtml(c.id)}</strong> (deleted by ${c.deletedBy}, modified by ${c.deletedBy === 'local' ? 'server' : 'you'})
-          <select data-conflict-choice="${idx}" style="margin-left:6px;padding:2px 6px;">
+          <strong>${escapeHtml(scope)}.${escapeHtml(c.id)}</strong> (deleted by ${c.deletedBy}, modified by ${c.deletedBy === 'local' ? 'server' : 'you'})
+          <select data-conflict-choice="${key}" style="margin-left:6px;padding:2px 6px;">
             <option value="keep">Keep surviving item</option>
             <option value="delete">Confirm delete</option>
           </select>
         </li>`;
       }
       return `<li style="margin-bottom:6px;">
-        <strong>${escapeHtml(c.id)}.${escapeHtml(c.field)}</strong>
+        <strong>${escapeHtml(scope)}.${escapeHtml(c.id)}.${escapeHtml(c.field)}</strong>
         — Base: <code>${escapeHtml(JSON.stringify(c.baseValue))}</code>
         | Yours: <code>${escapeHtml(JSON.stringify(c.localValue))}</code>
         | Server: <code>${escapeHtml(JSON.stringify(c.serverValue))}</code>
-        <select data-conflict-choice="${idx}" style="margin-left:6px;padding:2px 6px;">
+        <select data-conflict-choice="${key}" style="margin-left:6px;padding:2px 6px;">
           <option value="local">Use Mine</option>
           <option value="server">Use Server</option>
         </select>
@@ -991,10 +1029,158 @@ function renderConflictSummary(conflicts: MergeConflict[]): string {
     .join('');
 }
 
+function asCollectionMap(src: CmsState): Record<CollectionName, GenericItem[]> {
+  const out = {} as Record<CollectionName, GenericItem[]>;
+  (Object.keys(TAB_META) as TabKey[]).forEach((k) => {
+    out[k] = src[k] as unknown as GenericItem[];
+  });
+  return out;
+}
+
+/**
+ * R3-01 (1C, 1D, 1E, 1F): Reconciles EVERY collection against the latest server snapshot
+ * before advancing currentDraftRevisionId. Both auto-merge and explicit field choices
+ * share this exact path.
+ */
+function presentReconcileBanner(result: MultiCollectionReconcileResult, revisionLabel: string): void {
+  pendingReconcile = result;
+  syncActionButtons();
+
+  const dirtyPlans = result.plans.filter((p) => p.kind !== 'clean_refresh');
+  const dirtyNames = dirtyPlans.map((p) => p.collection).join(', ');
+
+  if (!result.ok) {
+    const details = result.ambiguousCollections
+      .map((a) => `<li><strong>${escapeHtml(a.collection)}</strong>: ${escapeHtml(a.reason)}</li>`)
+      .join('');
+    setBanner(
+      'error',
+      `<strong>Save conflict (409) — Ambiguous IDs require manual resolution:</strong>` +
+        `<ul style="margin:6px 0 8px 18px;padding:0;">${details}</ul>` +
+        `<button type="button" id="conflictReloadBtn" class="btn btn-sm admin-btn-outline" style="margin-right:8px;">Discard Mine &amp; Reload Server</button>` +
+        `<button type="button" id="conflictCancelBtn" class="btn btn-sm admin-btn-outline">Cancel</button>`
+    );
+    document.getElementById('conflictCancelBtn')?.addEventListener('click', () => {
+      pendingReconcile = null;
+      pendingServerSnapshot = null;
+      setBanner(null, '');
+      syncActionButtons();
+    });
+    document.getElementById('conflictReloadBtn')?.addEventListener('click', () => {
+      if (currentStaff) void loadServerDraft(currentStaff, true);
+    });
+    setStatus('Conflict — ambiguous IDs', true);
+    return;
+  }
+
+  const commitReconciledPlans = (choices: ReadonlyMap<string, string>) => {
+    if (!pendingServerSnapshot || !pendingReconcile) return;
+
+    // 1D: If any collection received another keystroke after the merge snapshot, recompute first.
+    const editedSinceMerge = pendingReconcile.plans.some(
+      (p) => editTracker.getVersion(p.collection) !== p.localEditVersionAtMerge
+    );
+    if (editedSinceMerge) {
+      const recomputed = reconcileAllCollections(
+        tabBaseline,
+        asCollectionMap(state),
+        asCollectionMap(pendingServerSnapshot.content),
+        new Set(editTracker.dirtyTabs()),
+        editTracker,
+        pendingServerSnapshot.revisionId
+      );
+      presentReconcileBanner(recomputed, revisionLabel);
+      showToast('New edits arrived during reconciliation — review updated merge before applying.');
+      return;
+    }
+
+    const updatedTabs: string[] = [];
+    for (const plan of pendingReconcile.plans) {
+      if (plan.kind === 'clean_refresh') {
+        (state as unknown as Record<TabKey, unknown>)[plan.collection] = structuredClone(plan.serverItems);
+        tabBaseline.set(plan.collection, {
+          items: structuredClone(plan.serverItems),
+          revisionId: pendingReconcile.serverRevisionId,
+          editVersion: editTracker.getVersion(plan.collection),
+        });
+        continue;
+      }
+      // Single shared applier for auto-merge & manual conflict choices (1E, 1F).
+      const finalItems = applyReconciliationDecisions(plan, choices);
+      (state as unknown as Record<TabKey, unknown>)[plan.collection] = finalItems;
+      tabBaseline.set(plan.collection, {
+        items: structuredClone(plan.serverItems),
+        revisionId: pendingReconcile.serverRevisionId,
+        editVersion: editTracker.markEdited(plan.collection),
+      });
+      updatedTabs.push(plan.collection);
+    }
+
+    // Advance the shared revision pointer ONLY after EVERY collection is reconciled (1D).
+    currentDraftRevisionId = pendingReconcile.serverRevisionId;
+    pendingReconcile = null;
+    pendingServerSnapshot = null;
+    renderEditor();
+    updateCounts();
+    syncActionButtons();
+    setBanner(
+      'info',
+      `Reconciled ${escapeHtml(updatedTabs.join(', ') || 'tabs')} onto ${escapeHtml(revisionLabel)}. ` +
+        `Click <strong>Save Current Tab</strong> for each modified tab to persist.`
+    );
+    setStatus(`Merged — save ${updatedTabs.length} tab${updatedTabs.length === 1 ? '' : 's'}`, true);
+  };
+
+  if (result.allConflicts.length === 0) {
+    setBanner(
+      'conflict',
+      `<strong>Save conflict (409) — Clean 3-way merge across ${escapeHtml(dirtyNames)}:</strong> ` +
+        `Another editor changed different fields/records. ${result.totalAutoMerged} independent change(s) can be preserved automatically.<br/>` +
+        `<button type="button" id="conflictAutoMergeBtn" class="btn btn-sm btn-primary" style="margin-top:8px;margin-right:8px;">Apply Merged Draft &amp; Set Latest Base</button>` +
+        `<button type="button" id="conflictReloadBtn" class="btn btn-sm admin-btn-outline" style="margin-top:8px;margin-right:8px;">Discard Mine &amp; Reload Server</button>` +
+        `<button type="button" id="conflictCancelBtn" class="btn btn-sm admin-btn-outline" style="margin-top:8px;">Cancel</button>`
+    );
+    document.getElementById('conflictAutoMergeBtn')?.addEventListener('click', () => {
+      commitReconciledPlans(new Map());
+    });
+  } else {
+    setBanner(
+      'conflict',
+      `<strong>Save conflict (409) — ${result.allConflicts.length} conflict(s) across ${escapeHtml(dirtyNames)} require your choice:</strong>` +
+        `<ul style="margin:6px 0 8px 18px;padding:0;">${renderConflictSummary(result.allConflicts)}</ul>` +
+        `<button type="button" id="conflictApplyChoicesBtn" class="btn btn-sm btn-primary" style="margin-right:8px;">Apply Choices &amp; Set Latest Base</button>` +
+        `<button type="button" id="conflictReloadBtn" class="btn btn-sm admin-btn-outline" style="margin-right:8px;">Discard Mine &amp; Reload</button>` +
+        `<button type="button" id="conflictCancelBtn" class="btn btn-sm admin-btn-outline">Cancel</button>`
+    );
+    document.getElementById('conflictApplyChoicesBtn')?.addEventListener('click', () => {
+      const bannerEl = document.getElementById('adminSyncBanner');
+      const choices = new Map<string, string>();
+      result.allConflicts.forEach((c) => {
+        const key = conflictKey(c);
+        const sel = bannerEl?.querySelector<HTMLSelectElement>(`[data-conflict-choice="${key}"]`);
+        if (sel) choices.set(key, sel.value);
+      });
+      commitReconciledPlans(choices);
+    });
+  }
+
+  document.getElementById('conflictCancelBtn')?.addEventListener('click', () => {
+    pendingReconcile = null;
+    pendingServerSnapshot = null;
+    setBanner(null, '');
+    setStatus('Conflict cancelled (previous state kept)', editTracker.dirtyCount() > 0);
+    syncActionButtons();
+  });
+  document.getElementById('conflictReloadBtn')?.addEventListener('click', () => {
+    if (currentStaff) void loadServerDraft(currentStaff, true);
+  });
+  setStatus('Conflict — review changes', true);
+}
+
   document.getElementById('publishDraftBtn')?.addEventListener('click', async () => {
     if (!currentStaff) return;
-    if (savingInFlight) {
-      showToast('Wait for the current save to finish before publishing.');
+    if (savingInFlight || reconcilingConflict || restoringImport || pendingReconcile !== null) {
+      showToast('Resolve pending saves, conflicts, or restores before publishing.');
       return;
     }
     if (editTracker.dirtyCount() > 0) {
@@ -1030,7 +1216,7 @@ function renderConflictSummary(conflicts: MergeConflict[]): string {
   });
 
   document.getElementById('saveAllBtn')?.addEventListener('click', async () => {
-    if (!currentStaff || draftLoading || draftLoadFailed || savingInFlight) return;
+    if (!currentStaff || draftLoading || draftLoadFailed || savingInFlight || reconcilingConflict || restoringImport || pendingReconcile !== null) return;
     const userAtStart = currentStaff.id;
     const tabToSave = activeTab;
     // NEW-02: Capture edit counter and copy BEFORE sending request.
@@ -1054,7 +1240,11 @@ function renderConflictSummary(conflicts: MergeConflict[]): string {
       if (currentStaff?.id !== userAtStart) return;
 
       currentDraftRevisionId = res.revisionId;
-      tabBaseline.set(tabToSave, structuredClone(itemsToSave) as unknown as GenericItem[]);
+      tabBaseline.set(tabToSave, {
+        items: structuredClone(itemsToSave) as unknown as GenericItem[],
+        revisionId: res.revisionId,
+        editVersion: submittedEditVersion,
+      });
       const cleared = clearTabDirty(tabToSave, submittedEditVersion);
       setBanner(null, '');
       if (cleared) {
@@ -1068,82 +1258,51 @@ function renderConflictSummary(conflicts: MergeConflict[]): string {
     } catch (error) {
       if (currentStaff?.id !== userAtStart) return;
       if (error instanceof ApiError && error.status === 409) {
-        // NEW-03: 3-way merge by stable ID (base + local + server).
-        const latest = await fetchAdminDraftSite().catch(() => null);
-        if (!latest?.content) {
-          setBanner('error', 'Save conflict (409), and the latest draft could not be loaded. Your edits remain in memory.');
-          setStatus('Conflict — retry load', true);
+        // R3-01 (1C, 1D): Reconcile EVERY collection against the latest server copy before advancing baseRevision.
+        reconcilingConflict = true;
+        syncActionButtons();
+        try {
+          const latest = await fetchAdminDraftSite().catch(() => null);
+          if (currentStaff?.id !== userAtStart) return;
+          if (!latest?.content) {
+            setBanner('error', 'Save conflict (409), and the latest draft could not be loaded. Your edits and revision base remain intact.');
+            setStatus('Conflict — retry load', true);
+            return;
+          }
+          // Ensure the tab that triggered 409 is included in dirty set.
+          const dirtySet = new Set(editTracker.dirtyTabs());
+          dirtySet.add(tabToSave);
+          pendingServerSnapshot = {
+            content: latest.content,
+            revisionId: latest.revisionId,
+            revisionNumber: latest.revisionNumber,
+          };
+          const reconciled = reconcileAllCollections(
+            tabBaseline,
+            asCollectionMap(state),
+            asCollectionMap(latest.content),
+            dirtySet,
+            editTracker,
+            latest.revisionId
+          );
+          presentReconcileBanner(reconciled, `rev-${latest.revisionNumber ?? 'latest'}`);
           return;
+        } finally {
+          reconcilingConflict = false;
+          syncActionButtons();
         }
-        const baseItems = tabBaseline.get(tabToSave) ?? [];
-        const localItems = structuredClone(state[tabToSave]) as unknown as GenericItem[];
-        const serverItems = latest.content[tabToSave] as unknown as GenericItem[];
-        const mergeResult = threeWayMergeCollection(baseItems, localItems, serverItems);
-
-        if (mergeResult.conflicts.length === 0) {
-          setBanner(
-            'conflict',
-            `<strong>Save conflict (409) — Clean 3-way merge available:</strong> Another editor changed different fields/records. ` +
-              `${mergeResult.autoMergedCount} independent change(s) can be preserved automatically.<br/>` +
-              `<button type="button" id="conflictAutoMergeBtn" class="btn btn-sm btn-primary" style="margin-top:8px;margin-right:8px;">Apply Merged Draft &amp; Set Latest Base</button>` +
-              `<button type="button" id="conflictReloadBtn" class="btn btn-sm admin-btn-outline" style="margin-top:8px;">Discard Mine &amp; Reload Server</button>`
-          );
-          document.getElementById('conflictAutoMergeBtn')?.addEventListener('click', () => {
-            (state as unknown as Record<TabKey, unknown>)[tabToSave] = mergeResult.merged;
-            // Refresh untouched tabs from server while preserving other dirty tabs.
-            (Object.keys(TAB_META) as TabKey[]).forEach((k) => {
-              if (k !== tabToSave && !editTracker.isDirty(k) && latest.content) {
-                (state as unknown as Record<TabKey, unknown>)[k] = structuredClone(latest.content[k]);
-                tabBaseline.set(k, structuredClone(latest.content[k]) as unknown as GenericItem[]);
-              }
-            });
-            tabBaseline.set(tabToSave, structuredClone(serverItems));
-            currentDraftRevisionId = latest.revisionId;
-            editTracker.markEdited(tabToSave);
-            renderEditor();
-            updateCounts();
-            setBanner('info', `Independent edits merged onto rev-${latest.revisionNumber ?? 'latest'}. Click <strong>Save Current Tab</strong> to persist.`);
-            setStatus('Merged — click Save', true);
-          });
-        } else {
-          setBanner(
-            'conflict',
-            `<strong>Save conflict (409) — ${mergeResult.conflicts.length} field conflict(s) require your choice:</strong>` +
-              `<ul style="margin:6px 0 8px 18px;padding:0;">${renderConflictSummary(mergeResult.conflicts)}</ul>` +
-              `<button type="button" id="conflictApplyChoicesBtn" class="btn btn-sm btn-primary" style="margin-right:8px;">Apply Choices &amp; Set Latest Base</button>` +
-              `<button type="button" id="conflictReloadBtn" class="btn btn-sm admin-btn-outline" style="margin-right:8px;">Discard Mine &amp; Reload</button>` +
-              `<button type="button" id="conflictCancelBtn" class="btn btn-sm admin-btn-outline">Cancel</button>`
-          );
-          document.getElementById('conflictApplyChoicesBtn')?.addEventListener('click', () => {
-            const nextList = structuredClone(mergeResult.merged);
-            const bannerEl = document.getElementById('adminSyncBanner');
-            mergeResult.conflicts.forEach((c, idx) => {
-              const choice = bannerEl?.querySelector<HTMLSelectElement>(`[data-conflict-choice="${idx}"]`)?.value;
-              const pos = nextList.findIndex((it) => it.id === c.id);
-              if (c.kind === 'delete_vs_edit') {
-                if (choice === 'delete' && pos >= 0) nextList.splice(pos, 1);
-                if (choice === 'keep' && pos < 0) nextList.push(structuredClone(c.survivingItem));
-              } else if (pos >= 0) {
-                nextList[pos][c.field] = structuredClone(choice === 'server' ? c.serverValue : c.localValue);
-              }
-            });
-            (state as unknown as Record<TabKey, unknown>)[tabToSave] = nextList;
-            tabBaseline.set(tabToSave, structuredClone(serverItems));
-            currentDraftRevisionId = latest.revisionId;
-            editTracker.markEdited(tabToSave);
-            renderEditor();
-            updateCounts();
-            setBanner('info', `Choices applied onto rev-${latest.revisionNumber ?? 'latest'}. Click <strong>Save Current Tab</strong> to persist.`);
-            setStatus('Resolved — click Save', true);
-          });
-          document.getElementById('conflictCancelBtn')?.addEventListener('click', () => {
-            setBanner(null, '');
-          });
-        }
-        document.getElementById('conflictReloadBtn')?.addEventListener('click', () => {
+      }
+      if (error instanceof ApiError && error.status === 0) {
+        // 1H: After a timeout/network drop, reload the working revision before retrying.
+        setBanner(
+          'error',
+          `Save timed out or lost connection. Your edits remain in memory — reload the working revision before retrying. ` +
+            `<button type="button" id="reloadAfterTimeoutBtn" class="btn btn-sm admin-btn-outline" style="margin-left:8px;">Reload Server Revision</button>`
+        );
+        document.getElementById('reloadAfterTimeoutBtn')?.addEventListener('click', () => {
           if (currentStaff) void loadServerDraft(currentStaff, true);
         });
-        setStatus('Conflict — review changes', true);
+        setStatus('Save timeout — reload before retry', true);
         return;
       }
       const msg = error instanceof ApiError ? error.message : 'Server draft save failed.';
@@ -1195,7 +1354,9 @@ function renderConflictSummary(conflicts: MergeConflict[]): string {
     showToast('Exported CMS JSON backup.');
   });
 
-  // NEW-01: Version-aware archive import with validation, preview, and atomic draft creation.
+  // NEW-01 / R3-03 / R3-02: Strict archive validation, preview, photo upload/finalize with checkpointed retry, and atomic draft import.
+  const importAssetCheckpoints = new Map<string, { mediaId: string; url: string }>();
+
   document.getElementById('importJsonInput')?.addEventListener('change', async (e) => {
     const inputEl = e.target as HTMLInputElement;
     const file = inputEl.files?.[0];
@@ -1207,50 +1368,147 @@ function renderConflictSummary(conflicts: MergeConflict[]): string {
         setBanner(
           'error',
           `<strong>${escapeHtml(result.error)}</strong>` +
-            `<ul style="margin:6px 0 0 18px;padding:0;">${result.details.slice(0, 8).map((d) => `<li>${escapeHtml(d)}</li>`).join('')}</ul>`
+            `<ul style="margin:6px 0 0 18px;padding:0;">${result.details.slice(0, 10).map((d) => `<li>${escapeHtml(d)}</li>`).join('')}</ul>`
         );
         showToast(result.error);
         return;
       }
 
-      const { diff, content, format } = result;
-      setBanner(
-        'info',
-        `<strong>Archive validated (${format.toUpperCase()}):</strong> ` +
-          `${diff.addedIds.length} added, ${diff.changedIds.length} changed, ${diff.removedIds.length} removed, ${diff.photosCount} photo(s) checksum-verified.<br/>` +
-          `<button type="button" id="confirmImportDraftBtn" class="btn btn-sm btn-primary" style="margin-top:8px;margin-right:8px;">Import as Draft Revision</button>` +
-          `<button type="button" id="cancelImportDraftBtn" class="btn btn-sm admin-btn-outline" style="margin-top:8px;">Cancel</button>`
-      );
+      const { diff, content, format, photoBindings, packageId } = result;
+      const baseLabel = currentDraftRevisionId ? escapeHtml(currentDraftRevisionId) : 'initial draft (none)';
+      const hasUnsaved = editTracker.dirtyCount() > 0;
+      const extraMediaNote =
+        diff.cloudMediaRefsCount || diff.externalMediaRefsCount
+          ? ` (${diff.cloudMediaRefsCount} cloud ref(s), ${diff.externalMediaRefsCount} external URL(s))`
+          : '';
 
-      document.getElementById('cancelImportDraftBtn')?.addEventListener('click', () => {
-        setBanner(null, '');
-      });
+      const renderPreviewBanner = (errorHtml?: string, isConflict = false) => {
+        setBanner(
+          errorHtml ? 'error' : 'info',
+          (errorHtml ? `${errorHtml}<div style="margin-top:8px;"></div>` : '') +
+            `<strong>Archive validated (${format.toUpperCase()}) → Destination: Server Working Draft (base: <code>${baseLabel}</code>):</strong><br/>` +
+            `${diff.addedIds.length} added, ${diff.changedIds.length} changed, ${diff.removedIds.length} removed, ` +
+            `${diff.photosCount} embedded photo(s) checksum- &amp; signature-verified${extraMediaNote}.` +
+            (hasUnsaved
+              ? `<label style="display:block;margin-top:8px;font-size:12px;"><input type="checkbox" id="confirmImportOverwriteChk" /> I understand my ${editTracker.dirtyCount()} unsaved tab(s) will be replaced when the imported draft loads.</label>`
+              : '') +
+            `<div style="margin-top:8px;display:flex;flex-wrap:wrap;gap:8px;align-items:center;">` +
+            (isConflict
+              ? `<button type="button" id="reloadImportDraftBtn" class="btn btn-sm btn-primary">Reload Server Draft &amp; Re-Preview</button>`
+              : `<button type="button" id="confirmImportDraftBtn" class="btn btn-sm btn-primary" ${hasUnsaved ? 'disabled' : ''}>${errorHtml ? 'Retry Import as Draft Revision' : 'Import as Draft Revision'}</button>`) +
+            `<button type="button" id="cancelImportDraftBtn" class="btn btn-sm admin-btn-outline">Cancel</button>` +
+            `<span id="importProgressNote" style="font-size:12px;color:#5a6a62;"></span>` +
+            `</div>`
+        );
 
-      document.getElementById('confirmImportDraftBtn')?.addEventListener('click', async () => {
-        if (!currentStaff) return;
+        const overwriteChk = document.getElementById('confirmImportOverwriteChk') as HTMLInputElement | null;
+        const confirmBtn = document.getElementById('confirmImportDraftBtn') as HTMLButtonElement | null;
+        overwriteChk?.addEventListener('change', () => {
+          if (confirmBtn) confirmBtn.disabled = !overwriteChk.checked;
+        });
+
+        document.getElementById('cancelImportDraftBtn')?.addEventListener('click', () => {
+          setBanner(null, '');
+        });
+
+        document.getElementById('reloadImportDraftBtn')?.addEventListener('click', () => {
+          if (currentStaff) void loadServerDraft(currentStaff, true);
+        });
+
+        document.getElementById('confirmImportDraftBtn')?.addEventListener('click', () => {
+          void runImportRestore();
+        });
+      };
+
+      const runImportRestore = async () => {
+        if (!currentStaff || restoringImport) return;
+        const userAtStart = currentStaff.id;
         const btn = document.getElementById('confirmImportDraftBtn') as HTMLButtonElement | null;
+        const progressEl = document.getElementById('importProgressNote');
         if (btn) btn.disabled = true;
+        restoringImport = true;
+        syncActionButtons();
+
         try {
+          // 2F: Upload & finalize every embedded photo (reusing checkpoints on retry).
+          const uploadedByKey = new Map<string, { mediaId: string; url: string }>();
+          for (let i = 0; i < photoBindings.length; i += 1) {
+            const binding = photoBindings[i];
+            const checkpointKey = `${packageId}:${binding.key}:${binding.photo.sha256}`;
+            const cached = importAssetCheckpoints.get(checkpointKey);
+            if (cached) {
+              uploadedByKey.set(binding.key, cached);
+              continue;
+            }
+            if (progressEl) {
+              progressEl.textContent = `Uploading & finalizing photo ${i + 1} of ${photoBindings.length}…`;
+            }
+            const ext =
+              binding.photo.mimeType === 'image/jpeg'
+                ? 'jpg'
+                : binding.photo.mimeType === 'image/webp'
+                  ? 'webp'
+                  : 'png';
+            const safeOwner = binding.ownerId.replace(/[^a-zA-Z0-9_-]/g, '_');
+            const copy = new Uint8Array(binding.photo.bytes.byteLength);
+            copy.set(binding.photo.bytes);
+            const photoFile = new File([copy.buffer], `restore-${binding.ownerCollection}-${safeOwner}.${ext}`, {
+              type: binding.photo.mimeType,
+            });
+            const uploaded = await uploadPublicImage(photoFile, binding.ownerCollection, binding.ownerId);
+            if (currentStaff?.id !== userAtStart) return;
+            const entry = { mediaId: uploaded.mediaId, url: uploaded.url };
+            importAssetCheckpoints.set(checkpointKey, entry);
+            uploadedByKey.set(binding.key, entry);
+          }
+
+          // 2G: Rewrite mediaId + display URLs on a cloned content object before committing.
+          const rewrittenContent = rewriteContentWithRestoredMedia(content, photoBindings, uploadedByKey);
+          if (progressEl) {
+            progressEl.textContent = 'Creating draft revision…';
+          }
+
           const imported = await apiRequest<{ revisionId: string; revisionNumber: number }>(
             '/admin/revisions/import',
             {
               method: 'POST',
               body: {
                 baseRevision: currentDraftRevisionId,
-                content,
-                changeSummary: `Imported ${format} backup archive`,
+                content: rewrittenContent,
+                changeSummary: `Imported ${format} backup archive (${photoBindings.length} photo${photoBindings.length === 1 ? '' : 's'} restored)`,
               },
             }
           );
+
+          // Clear checkpoints for this package after atomic draft commit succeeds.
+          for (const binding of photoBindings) {
+            importAssetCheckpoints.delete(`${packageId}:${binding.key}:${binding.photo.sha256}`);
+          }
+
+          // 2H: Reload & verify returned draft through GET /admin/site; published site untouched.
           await loadServerDraft(currentStaff, true);
-          showToast(`Imported as draft rev-${imported.revisionNumber}. Published site unchanged.`);
+          showToast(
+            `Imported as draft rev-${imported.revisionNumber} (${photoBindings.length} photo${photoBindings.length === 1 ? '' : 's'} restored). Published site unchanged.`
+          );
         } catch (err) {
-          const msg = err instanceof ApiError ? err.message : 'Draft import failed. Previous draft unchanged.';
-          setBanner('error', escapeHtml(msg));
+          const isConflict = err instanceof ApiError && err.status === 409;
+          const msg = err instanceof Error ? err.message : 'Draft import failed. Previous draft unchanged.';
+          const checkpointCount = photoBindings.filter((b) =>
+            importAssetCheckpoints.has(`${packageId}:${b.key}:${b.photo.sha256}`)
+          ).length;
+          const retryHint =
+            checkpointCount > 0
+              ? ` (${checkpointCount}/${photoBindings.length} finalized photo(s) saved for safe retry.)`
+              : '';
+          renderPreviewBanner(`<strong>Import stopped:</strong> ${escapeHtml(msg + retryHint)}`, isConflict);
           showToast(msg);
-          if (btn) btn.disabled = false;
+        } finally {
+          restoringImport = false;
+          syncActionButtons();
         }
-      });
+      };
+
+      renderPreviewBanner();
     } catch {
       showToast('Could not read the selected archive file.');
     } finally {

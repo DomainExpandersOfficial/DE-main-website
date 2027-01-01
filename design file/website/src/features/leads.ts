@@ -1,4 +1,11 @@
 import { ApiError, apiRequest } from '../utils/api';
+import {
+  buildLeadPatchPayload,
+  describeOwnerState,
+  resolveAssigneeSelectOptions,
+  type AssigneeDirectoryState,
+  type AssigneeOption,
+} from '../utils/leadOwnership';
 import { escapeHtml, showToast } from '../utils/ui';
 
 type LeadStage =
@@ -77,12 +84,6 @@ export interface LeadsInboxHandle {
   open(canWrite: boolean, canConvert: boolean, currentUserId: string, isManager?: boolean): void;
 }
 
-interface AssigneeOption {
-  id: string;
-  displayName: string;
-  roles: string[];
-}
-
 /**
  * Self-contained Admin Sales Inbox UI (Phase A3 / BUG-07).
  * Uses existing /api/v1/admin/leads* and /api/v1/admin/jobs endpoints.
@@ -101,6 +102,11 @@ export function createLeadsInbox(mountEl: HTMLElement): LeadsInboxHandle {
   let isManager = false;
   let currentUserId = '';
   let assignees: AssigneeOption[] = [];
+  let assigneesState: AssigneeDirectoryState = 'loading';
+  let assigneesRequestSeq = 0;
+  let detailRequestSeq = 0;
+  let ownerChanged = false;
+  let pendingSelectedOwnerId: string | null = null;
   let listController: AbortController | null = null;
   let detailController: AbortController | null = null;
   let showJobs = false;
@@ -296,22 +302,69 @@ export function createLeadsInbox(mountEl: HTMLElement): LeadsInboxHandle {
   function ownerLabel(ownerId: string | null): string {
     if (!ownerId) return 'Unassigned';
     const hit = assignees.find((a) => a.id === ownerId);
-    return hit ? hit.displayName : 'Assigned';
+    if (hit) return hit.displayName;
+    if (assigneesState === 'failed' || assigneesState === 'loading') return 'Assigned (current)';
+    return 'Assigned (no longer selectable)';
   }
 
-  function renderAssigneeOptions(selectedId: string | null): string {
-    const opts = isManager
-      ? assignees
-      : assignees.filter((a) => a.id === currentUserId || a.id === selectedId);
-    return (
-      `<option value="" ${selectedId === null ? 'selected' : ''}>Unassigned</option>` +
-      opts
-        .map(
-          (a) =>
-            `<option value="${escapeHtml(a.id)}" ${a.id === selectedId ? 'selected' : ''}>${escapeHtml(a.displayName)} (${escapeHtml(a.roles.join(', '))})</option>`
-        )
-        .join('')
-    );
+  function renderAssigneeSelectHtml(selectedId: string | null): {
+    html: string;
+    disabled: boolean;
+    note: string;
+  } {
+    const view = resolveAssigneeSelectOptions({
+      assignees,
+      directoryState: assigneesState,
+      isManager,
+      currentUserId,
+      selectedOwnerId: selectedId,
+    });
+    const html = view.options
+      .map(
+        (o) =>
+          `<option value="${escapeHtml(o.value)}" ${o.selected ? 'selected' : ''}>${escapeHtml(o.label)}</option>`
+      )
+      .join('');
+    return {
+      html,
+      disabled: view.disabled,
+      note: describeOwnerState(assigneesState, selectedId, view.staleOwner),
+    };
+  }
+
+  // Updates ONLY the owner selector & status note in place so a late directory response
+  // never wipes unsaved edits in stage, nextAction, or lostReason (R3-04, 3B, 3D).
+  function syncOwnerControlsInPlace(): void {
+    if (!selectedDetail) return;
+    const panel = mountEl.querySelector<HTMLElement>('#leadsDetailPanel');
+    if (!panel) return;
+    const lead = selectedDetail.lead;
+    const activeOwnerId = ownerChanged ? pendingSelectedOwnerId : lead.ownerUserId;
+    const ownerView = renderAssigneeSelectHtml(activeOwnerId);
+
+    const ownerSel = panel.querySelector<HTMLSelectElement>('#leadOwnerSelect');
+    if (ownerSel) {
+      ownerSel.innerHTML = ownerView.html;
+      ownerSel.disabled = ownerView.disabled;
+    }
+    const noteWrap = panel.querySelector<HTMLElement>('#leadOwnerDirectoryNote');
+    if (noteWrap) {
+      const retryBtn =
+        assigneesState === 'failed'
+          ? ` <button type="button" id="retryAssigneesBtn" class="btn btn-sm admin-btn-outline" style="padding:2px 8px;margin-left:6px;">Retry</button>`
+          : '';
+      noteWrap.hidden = !ownerView.note && assigneesState !== 'failed';
+      noteWrap.innerHTML = `${escapeHtml(ownerView.note)}${retryBtn}`;
+      noteWrap.querySelector<HTMLButtonElement>('#retryAssigneesBtn')?.addEventListener('click', () => {
+        void loadAssignees();
+      });
+    }
+    const fuSel = panel.querySelector<HTMLSelectElement>('#leadFollowUpOwnerSelect');
+    if (fuSel) {
+      const fuView = renderAssigneeSelectHtml(currentUserId);
+      fuSel.innerHTML = fuView.html;
+      fuSel.disabled = fuView.disabled;
+    }
   }
 
   function renderDetail(): void {
@@ -324,6 +377,12 @@ export function createLeadsInbox(mountEl: HTMLElement): LeadsInboxHandle {
 
     const { lead, notes, followUps, events } = selectedDetail;
     const isConverted = Boolean(lead.convertedClientOrgId && lead.convertedProjectBriefId);
+    const ownerView = renderAssigneeSelectHtml(lead.ownerUserId);
+    const fuOwnerView = renderAssigneeSelectHtml(currentUserId);
+    const ownerRetryBtn =
+      assigneesState === 'failed'
+        ? ` <button type="button" id="retryAssigneesBtn" class="btn btn-sm admin-btn-outline" style="padding:2px 8px;margin-left:6px;">Retry</button>`
+        : '';
 
     panel.innerHTML = `
       <div style="display:grid;gap:14px;">
@@ -352,9 +411,10 @@ export function createLeadsInbox(mountEl: HTMLElement): LeadsInboxHandle {
             <input name="lostReason" value="${escapeHtml(lead.lostReason ?? '')}" placeholder="Lost reason (required if LOST)" style="padding:8px;border:1px solid #cfd9d3;border-radius:8px;font:inherit;" />
             <label style="display:grid;gap:4px;font-size:12px;font-weight:600;">
               Assigned Owner
-              <select name="ownerUserId" style="padding:8px;border:1px solid #cfd9d3;border-radius:8px;font:inherit;background:#fff;">
-                ${renderAssigneeOptions(lead.ownerUserId)}
+              <select id="leadOwnerSelect" name="ownerUserId" ${ownerView.disabled ? 'disabled' : ''} style="padding:8px;border:1px solid #cfd9d3;border-radius:8px;font:inherit;background:${ownerView.disabled ? '#f4f7f5' : '#fff'};">
+                ${ownerView.html}
               </select>
+              <span id="leadOwnerDirectoryNote" ${!ownerView.note && assigneesState !== 'failed' ? 'hidden' : ''} style="font-size:11px;font-weight:400;color:${assigneesState === 'failed' ? '#b42318' : '#5a6a62'};">${escapeHtml(ownerView.note)}${ownerRetryBtn}</span>
             </label>
             <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
               <button type="submit" class="btn btn-primary btn-sm">Save Update</button>
@@ -366,8 +426,8 @@ export function createLeadsInbox(mountEl: HTMLElement): LeadsInboxHandle {
             <strong style="font-size:13px;">Schedule Follow-Up</strong>
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
               <input name="dueAt" type="datetime-local" required style="padding:8px;border:1px solid #cfd9d3;border-radius:8px;font:inherit;" />
-              <select name="followUpOwnerId" style="padding:8px;border:1px solid #cfd9d3;border-radius:8px;font:inherit;background:#fff;">
-                ${renderAssigneeOptions(currentUserId)}
+              <select id="leadFollowUpOwnerSelect" name="followUpOwnerId" ${fuOwnerView.disabled ? 'disabled' : ''} style="padding:8px;border:1px solid #cfd9d3;border-radius:8px;font:inherit;background:${fuOwnerView.disabled ? '#f4f7f5' : '#fff'};">
+                ${fuOwnerView.html}
               </select>
             </div>
             <input name="note" required maxlength="500" placeholder="Follow-up note (1–500 chars)" style="padding:8px;border:1px solid #cfd9d3;border-radius:8px;font:inherit;" />
@@ -413,39 +473,66 @@ export function createLeadsInbox(mountEl: HTMLElement): LeadsInboxHandle {
       </div>
     `;
 
+    // R3-04 (3B): Track explicit user intent ONLY on a real change event.
+    panel.querySelector<HTMLSelectElement>('#leadOwnerSelect')?.addEventListener('change', (e) => {
+      if (assigneesState !== 'ready') return;
+      const raw = (e.currentTarget as HTMLSelectElement).value.trim();
+      const next = raw === '' ? null : raw;
+      pendingSelectedOwnerId = next;
+      ownerChanged = next !== lead.ownerUserId;
+    });
+
+    panel.querySelector<HTMLButtonElement>('#retryAssigneesBtn')?.addEventListener('click', () => {
+      void loadAssignees();
+    });
+
     panel.querySelector<HTMLFormElement>('#leadUpdateForm')?.addEventListener('submit', async (e) => {
       e.preventDefault();
-      const fd = new FormData(e.currentTarget as HTMLFormElement);
+      const form = e.currentTarget as HTMLFormElement;
+      const fd = new FormData(form);
       const stage = String(fd.get('stage')) as LeadStage;
       const lostReason = String(fd.get('lostReason') ?? '').trim();
       const nextAction = String(fd.get('nextAction') ?? '').trim();
-      const rawOwner = String(fd.get('ownerUserId') ?? '').trim();
-      const nextOwner = rawOwner === '' ? null : rawOwner;
       if (stage === 'LOST' && !lostReason) {
         showToast('Lost reason is required when marking a lead as Lost.');
         return;
       }
+      const patchBody = buildLeadPatchPayload({
+        expectedVersion: lead.version,
+        stage,
+        nextAction,
+        lostReason,
+        originalOwnerId: lead.ownerUserId,
+        selectedOwnerId: ownerChanged ? pendingSelectedOwnerId : lead.ownerUserId,
+        ownerChanged,
+        directoryState: assigneesState,
+      });
       try {
-        const patchBody: Record<string, unknown> = {
-          expectedVersion: lead.version,
-          stage,
-          ...(lostReason ? { lostReason } : {}),
-          nextAction: nextAction || null,
-          markFirstHumanReply: stage !== 'NEW',
-        };
-        if (nextOwner !== lead.ownerUserId) {
-          patchBody.ownerUserId = nextOwner;
-        }
         await apiRequest(`/admin/leads/${encodeURIComponent(lead.id)}`, {
           method: 'PATCH',
           body: patchBody,
         });
+        ownerChanged = false;
+        pendingSelectedOwnerId = null;
         showToast('Lead updated.');
         await Promise.all([loadDetail(lead.id), loadLeads(true), loadMetrics()]);
       } catch (err) {
         if (err instanceof ApiError && err.status === 409) {
-          showToast('Conflict: another teammate updated this lead. Refreshing latest version.');
+          // R3-04 (3C): Preserve unrelated form edits while refreshing server version & owner.
+          const savedStage = stage;
+          const savedNextAction = nextAction;
+          const savedLostReason = lostReason;
+          showToast('Conflict: another teammate updated this lead. Refreshed latest version — review and retry.');
           await loadDetail(lead.id);
+          const refreshedForm = mountEl.querySelector<HTMLFormElement>('#leadUpdateForm');
+          if (refreshedForm) {
+            const stEl = refreshedForm.querySelector<HTMLSelectElement>('select[name="stage"]');
+            const naEl = refreshedForm.querySelector<HTMLInputElement>('input[name="nextAction"]');
+            const lrEl = refreshedForm.querySelector<HTMLInputElement>('input[name="lostReason"]');
+            if (stEl) stEl.value = savedStage;
+            if (naEl) naEl.value = savedNextAction;
+            if (lrEl) lrEl.value = savedLostReason;
+          }
           return;
         }
         showToast(err instanceof ApiError ? err.message : 'Unable to update lead.');
@@ -556,13 +643,20 @@ export function createLeadsInbox(mountEl: HTMLElement): LeadsInboxHandle {
   async function loadDetail(id: string): Promise<void> {
     detailController?.abort();
     detailController = new AbortController();
+    const seq = ++detailRequestSeq;
+    // Switching leads always resets explicit owner-change intent (3B).
+    ownerChanged = false;
+    pendingSelectedOwnerId = null;
     try {
-      selectedDetail = await apiRequest<LeadDetail>(`/admin/leads/${encodeURIComponent(id)}`, {
+      const detail = await apiRequest<LeadDetail>(`/admin/leads/${encodeURIComponent(id)}`, {
         signal: detailController.signal,
       });
+      // Ignore late response for a different lead (3D).
+      if (seq !== detailRequestSeq || id !== selectedLeadId) return;
+      selectedDetail = detail;
       renderDetail();
     } catch (err) {
-      if (detailController.signal.aborted) return;
+      if (detailController.signal.aborted || seq !== detailRequestSeq) return;
       showToast(err instanceof ApiError ? err.message : 'Unable to load lead detail.');
     }
   }
@@ -597,12 +691,20 @@ export function createLeadsInbox(mountEl: HTMLElement): LeadsInboxHandle {
   }
 
   async function loadAssignees(): Promise<void> {
+    const seq = ++assigneesRequestSeq;
+    assigneesState = 'loading';
+    syncOwnerControlsInPlace();
     try {
       const res = await apiRequest<{ assignees: AssigneeOption[] }>('/admin/leads/assignees');
+      if (seq !== assigneesRequestSeq) return;
       assignees = res.assignees;
+      assigneesState = res.assignees.length === 0 ? 'empty' : 'ready';
     } catch {
-      assignees = [];
+      if (seq !== assigneesRequestSeq) return;
+      // Preserve last known state as failed WITHOUT clearing existing lead owner!
+      assigneesState = 'failed';
     }
+    syncOwnerControlsInPlace();
   }
 
   return {

@@ -65,6 +65,7 @@ export type GenericItem = { id: string } & Record<string, unknown>;
 
 export interface FieldConflict {
   kind: 'field';
+  collection?: CollectionName;
   id: string;
   field: string;
   baseValue: unknown;
@@ -74,13 +75,23 @@ export interface FieldConflict {
 
 export interface DeleteVsEditConflict {
   kind: 'delete_vs_edit';
+  collection?: CollectionName;
   id: string;
   deletedBy: 'local' | 'server';
   survivingItem: GenericItem;
   baseItem: GenericItem;
 }
 
-export type MergeConflict = FieldConflict | DeleteVsEditConflict;
+export interface OrderConflict {
+  kind: 'order';
+  collection?: CollectionName;
+  id: '__order__';
+  baseOrder: string[];
+  localOrder: string[];
+  serverOrder: string[];
+}
+
+export type MergeConflict = FieldConflict | DeleteVsEditConflict | OrderConflict;
 
 export interface ThreeWayMergeResult {
   merged: GenericItem[];
@@ -88,15 +99,49 @@ export interface ThreeWayMergeResult {
   autoMergedCount: number;
 }
 
+export function conflictKey(c: MergeConflict): string {
+  const col = c.collection ?? '';
+  if (c.kind === 'order') return `${col}:__order__:order`;
+  if (c.kind === 'delete_vs_edit') return `${col}:${c.id}:__delete__`;
+  return `${col}:${c.id}:${c.field}`;
+}
+
+export interface TabBaselineEntry {
+  items: GenericItem[];
+  revisionId: string | null;
+  editVersion: number;
+}
+
+export interface CollectionReconcilePlan {
+  collection: CollectionName;
+  kind: 'clean_refresh' | 'auto_merge' | 'conflict' | 'ambiguous_ids';
+  localEditVersionAtMerge: number;
+  merged: GenericItem[];
+  serverItems: GenericItem[];
+  conflicts: MergeConflict[];
+  autoMergedCount: number;
+  error?: string;
+}
+
+export interface MultiCollectionReconcileResult {
+  ok: boolean;
+  serverRevisionId: string | null;
+  plans: CollectionReconcilePlan[];
+  allConflicts: MergeConflict[];
+  totalAutoMerged: number;
+  ambiguousCollections: { collection: CollectionName; reason: string }[];
+}
+
 function stableEqual(a: unknown, b: unknown): boolean {
   return JSON.stringify(a) === JSON.stringify(b);
 }
 
 /**
- * NEW-03: 3-way merge by stable record ID.
+ * NEW-03 / R3-01: 3-way merge by stable record ID.
  * - Independent field or record edits from both editors survive automatically.
  * - Identical edits are accepted once.
- * - Competing same-field changes and delete-vs-edit emit explicit conflict entries.
+ * - Competing same-field changes, delete-vs-edit, and incompatible list ordering
+ *   emit explicit conflict entries requiring a deliberate choice.
  */
 export function threeWayMergeCollection(
   baseItems: GenericItem[],
@@ -107,9 +152,25 @@ export function threeWayMergeCollection(
   const localById = new Map(localItems.map((it) => [it.id, it]));
   const serverById = new Map(serverItems.map((it) => [it.id, it]));
 
+  // Detect incompatible reordering of records shared across base, local, and server (1E).
+  const sharedIds = new Set(
+    baseItems
+      .map((it) => it.id)
+      .filter((id) => localById.has(id) && serverById.has(id))
+  );
+  const baseOrder = baseItems.map((it) => it.id).filter((id) => sharedIds.has(id));
+  const localOrder = localItems.map((it) => it.id).filter((id) => sharedIds.has(id));
+  const serverOrder = serverItems.map((it) => it.id).filter((id) => sharedIds.has(id));
+  const localReordered = !stableEqual(baseOrder, localOrder);
+  const serverReordered = !stableEqual(baseOrder, serverOrder);
+
+  const primaryList = localReordered && !serverReordered ? localItems : serverItems;
+  const secondaryLists =
+    primaryList === localItems ? [serverItems, baseItems] : [localItems, baseItems];
+
   const orderedIds: string[] = [];
   const seen = new Set<string>();
-  for (const list of [serverItems, localItems, baseItems]) {
+  for (const list of [primaryList, ...secondaryLists]) {
     for (const item of list) {
       if (!seen.has(item.id)) {
         seen.add(item.id);
@@ -121,6 +182,20 @@ export function threeWayMergeCollection(
   const merged: GenericItem[] = [];
   const conflicts: MergeConflict[] = [];
   let autoMergedCount = 0;
+
+  if (localReordered && serverReordered && !stableEqual(localOrder, serverOrder)) {
+    conflicts.push({
+      kind: 'order',
+      id: '__order__',
+      baseOrder,
+      localOrder,
+      serverOrder,
+    });
+  } else if (localReordered && !serverReordered) {
+    autoMergedCount += 1;
+  } else if (!localReordered && serverReordered) {
+    autoMergedCount += 1;
+  }
 
   for (const id of orderedIds) {
     const base = baseById.get(id);
@@ -216,6 +291,146 @@ export function threeWayMergeCollection(
   return { merged, conflicts, autoMergedCount };
 }
 
+function applyPreferredOrder(items: GenericItem[], preferredOrder: string[]): GenericItem[] {
+  const byId = new Map(items.map((it) => [it.id, it]));
+  const ordered: GenericItem[] = [];
+  const placed = new Set<string>();
+  for (const id of preferredOrder) {
+    const hit = byId.get(id);
+    if (hit && !placed.has(id)) {
+      ordered.push(hit);
+      placed.add(id);
+    }
+  }
+  for (const item of items) {
+    if (!placed.has(item.id)) ordered.push(item);
+  }
+  return ordered;
+}
+
+/**
+ * R3-01 (1E, 1F): Single shared reconciliation applier for both auto-merge and explicit user choices.
+ */
+export function applyReconciliationDecisions(
+  plan: CollectionReconcilePlan,
+  choices: ReadonlyMap<string, string>
+): GenericItem[] {
+  let nextList = structuredClone(plan.merged);
+  let chosenOrder: string[] | null = null;
+
+  for (const c of plan.conflicts) {
+    const choice = choices.get(conflictKey(c));
+    if (c.kind === 'order') {
+      chosenOrder = choice === 'server' ? c.serverOrder : c.localOrder;
+      continue;
+    }
+    const pos = nextList.findIndex((it) => it.id === c.id);
+    if (c.kind === 'delete_vs_edit') {
+      if (choice === 'delete' && pos >= 0) nextList.splice(pos, 1);
+      if (choice === 'keep' && pos < 0) nextList.push(structuredClone(c.survivingItem));
+      continue;
+    }
+    if (pos >= 0) {
+      nextList[pos][c.field] = structuredClone(choice === 'server' ? c.serverValue : c.localValue);
+    }
+  }
+
+  if (chosenOrder) {
+    nextList = applyPreferredOrder(nextList, chosenOrder);
+  }
+  return nextList;
+}
+
+/**
+ * R3-01 (1C, 1D, 1F): Reconciles EVERY collection before advancing the shared draft revision pointer.
+ * - Clean collections refresh to the latest server copy.
+ * - Every dirty collection runs 3-way merge using its own cloned baseline, local state, and server state.
+ * - Ambiguous/duplicate IDs block auto-advance and surface explicit manual-resolution errors.
+ */
+export function reconcileAllCollections(
+  baselines: ReadonlyMap<CollectionName, TabBaselineEntry>,
+  localState: Record<CollectionName, GenericItem[]>,
+  serverState: Record<CollectionName, GenericItem[]>,
+  dirtyTabs: ReadonlySet<CollectionName>,
+  tracker: TabEditTracker,
+  serverRevisionId: string | null
+): MultiCollectionReconcileResult {
+  const plans: CollectionReconcilePlan[] = [];
+  const allConflicts: MergeConflict[] = [];
+  const ambiguousCollections: { collection: CollectionName; reason: string }[] = [];
+  let totalAutoMerged = 0;
+
+  for (const col of REQUIRED_COLLECTIONS) {
+    const serverItems = structuredClone(serverState[col] ?? []);
+    const localEditVersionAtMerge = tracker.getVersion(col);
+
+    if (!dirtyTabs.has(col)) {
+      plans.push({
+        collection: col,
+        kind: 'clean_refresh',
+        localEditVersionAtMerge,
+        merged: serverItems,
+        serverItems: structuredClone(serverItems),
+        conflicts: [],
+        autoMergedCount: 0,
+      });
+      continue;
+    }
+
+    const baseItems = structuredClone(baselines.get(col)?.items ?? []);
+    const localItems = structuredClone(localState[col] ?? []);
+
+    const dupErr =
+      validateUniqueIds(baseItems, `${col} (base)`) ??
+      validateUniqueIds(localItems, `${col} (local)`) ??
+      validateUniqueIds(serverItems, `${col} (server)`);
+
+    if (dupErr) {
+      ambiguousCollections.push({ collection: col, reason: dupErr });
+      plans.push({
+        collection: col,
+        kind: 'ambiguous_ids',
+        localEditVersionAtMerge,
+        merged: localItems,
+        serverItems,
+        conflicts: [],
+        autoMergedCount: 0,
+        error: dupErr,
+      });
+      continue;
+    }
+
+    const mergeResult = threeWayMergeCollection(baseItems, localItems, serverItems);
+    const taggedConflicts = mergeResult.conflicts.map((c) => ({ ...c, collection: col }));
+    allConflicts.push(...taggedConflicts);
+    totalAutoMerged += mergeResult.autoMergedCount;
+
+    plans.push({
+      collection: col,
+      kind: taggedConflicts.length > 0 ? 'conflict' : 'auto_merge',
+      localEditVersionAtMerge,
+      merged: mergeResult.merged,
+      serverItems,
+      conflicts: taggedConflicts,
+      autoMergedCount: mergeResult.autoMergedCount,
+    });
+  }
+
+  return {
+    ok: ambiguousCollections.length === 0,
+    serverRevisionId,
+    plans,
+    allConflicts,
+    totalAutoMerged,
+    ambiguousCollections,
+  };
+}
+
+export const ALLOWED_ARCHIVE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+export const MAX_ARCHIVE_PHOTO_BYTES = 10 * 1024 * 1024;
+export const MAX_ARCHIVE_TOTAL_BYTES = 50 * 1024 * 1024;
+const SHA256_HEX_RE = /^[a-f0-9]{64}$/i;
+
 export interface DecodedArchivePhoto {
   key: string;
   ownerCollection: 'team' | 'projects';
@@ -225,10 +440,19 @@ export interface DecodedArchivePhoto {
   bytes: Uint8Array;
 }
 
+export interface ArchivePhotoBinding {
+  key: string;
+  ownerCollection: 'team' | 'projects';
+  ownerId: string;
+  photo: DecodedArchivePhoto;
+}
+
 export interface ArchiveDiffSummary {
   format: 'v2' | 'legacy';
   counts: Record<CollectionName, number>;
   photosCount: number;
+  cloudMediaRefsCount: number;
+  externalMediaRefsCount: number;
   addedIds: string[];
   changedIds: string[];
   removedIds: string[];
@@ -240,6 +464,8 @@ export type ParseArchiveResult =
       format: 'v2' | 'legacy';
       content: CmsState;
       photos: DecodedArchivePhoto[];
+      photoBindings: ArchivePhotoBinding[];
+      packageId: string;
       diff: ArchiveDiffSummary;
     }
   | {
@@ -247,6 +473,45 @@ export type ParseArchiveResult =
       error: string;
       details: string[];
     };
+
+function hasValidImageSignature(bytes: Uint8Array, mimeType: string): boolean {
+  if (mimeType === 'image/png') {
+    if (bytes.length < 8) return false;
+    return (
+      bytes[0] === 0x89 &&
+      bytes[1] === 0x50 &&
+      bytes[2] === 0x4e &&
+      bytes[3] === 0x47 &&
+      bytes[4] === 0x0d &&
+      bytes[5] === 0x0a &&
+      bytes[6] === 0x1a &&
+      bytes[7] === 0x0a
+    );
+  }
+  if (mimeType === 'image/jpeg') {
+    if (bytes.length < 3) return false;
+    return bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+  }
+  if (mimeType === 'image/webp') {
+    if (bytes.length < 12) return false;
+    return (
+      bytes[0] === 0x52 && // R
+      bytes[1] === 0x49 && // I
+      bytes[2] === 0x46 && // F
+      bytes[3] === 0x46 && // F
+      bytes[8] === 0x57 && // W
+      bytes[9] === 0x45 && // E
+      bytes[10] === 0x42 && // B
+      bytes[11] === 0x50 // P
+    );
+  }
+  return false;
+}
+
+function estimateBase64Bytes(cleanB64: string): number {
+  const padding = cleanB64.endsWith('==') ? 2 : cleanB64.endsWith('=') ? 1 : 0;
+  return Math.max(0, Math.floor((cleanB64.length * 3) / 4) - padding);
+}
 
 function decodeBase64(b64: string): Uint8Array | null {
   try {
@@ -272,6 +537,51 @@ async function computeSha256Hex(bytes: Uint8Array): Promise<string> {
     .join('');
 }
 
+function resolvePhotoBinding(
+  photo: DecodedArchivePhoto,
+  content: CmsState
+): { ownerId?: string; error?: string } {
+  const { key, ownerCollection } = photo;
+  if (key.startsWith('idx:') || key.startsWith('project-idx:')) {
+    return {
+      error: `Photo "${key}": array-position key is ambiguous and cannot be matched safely without a stable record ID.`,
+    };
+  }
+  if (ownerCollection === 'team') {
+    if (key.startsWith('id:')) {
+      const targetId = key.slice(3).trim();
+      const matches = content.team.filter((m) => m.id === targetId);
+      if (matches.length !== 1) {
+        return { error: `Photo "${key}": unresolved team reference ("${targetId}" not found).` };
+      }
+      return { ownerId: matches[0].id };
+    }
+    if (key.startsWith('email:')) {
+      const email = key.slice(6).trim().toLowerCase();
+      const matches = content.team.filter((m) => (m.email ?? '').trim().toLowerCase() === email);
+      if (matches.length === 0) {
+        return { error: `Photo "${key}": unresolved team email reference.` };
+      }
+      if (matches.length > 1) {
+        return { error: `Photo "${key}": ambiguous team email reference (${matches.length} matches).` };
+      }
+      return { ownerId: matches[0].id };
+    }
+    return { error: `Photo "${key}": unreferenced or unsupported team key format.` };
+  }
+
+  // projects
+  if (key.startsWith('project:')) {
+    const targetSlug = key.slice(8).trim().toLowerCase();
+    const matches = content.projects.filter((p) => p.id.trim().toLowerCase() === targetSlug);
+    if (matches.length !== 1) {
+      return { error: `Photo "${key}": unresolved project reference ("${targetSlug}" not found).` };
+    }
+    return { ownerId: matches[0].id };
+  }
+  return { error: `Photo "${key}": unreferenced or unsupported project key format.` };
+}
+
 function validateUniqueIds(items: unknown[], col: string): string | null {
   const seen = new Set<string>();
   for (let i = 0; i < items.length; i += 1) {
@@ -289,10 +599,12 @@ function validateUniqueIds(items: unknown[], col: string): string | null {
 }
 
 /**
- * NEW-01: Explicit archive format detection & integrity validation.
- * - Supports v2 backup archives (`schemaVersion: 2`, nested `content`, `photos` with SHA-256).
- * - Supports legacy flat JSON (all 7 collections at root, no unknown schemaVersion).
- * - Rejects incomplete archives, unknown versions, duplicate IDs, and corrupted photo bytes.
+ * NEW-01 / R3-03: Strict archive format detection & integrity validation (2A–2D).
+ * - v2 requires status === 'complete', content object, photos array, non-negative integer counts,
+ *   exact photosExported === photos.length, unique keys, allowed MIME, declared size,
+ *   mandatory valid SHA-256, image signature magic bytes, size limits before allocation,
+ *   and unambiguous record-ID reference binding.
+ * - Legacy flat JSON (no schemaVersion) is accepted strictly as content-only input.
  * - NEVER substitutes bundled defaults for missing sections.
  */
 export async function parseAndValidateImportArchive(
@@ -314,6 +626,7 @@ export async function parseAndValidateImportArchive(
   let format: 'v2' | 'legacy';
   let contentObj: Record<string, unknown>;
   let rawPhotos: unknown[] = [];
+  const details: string[] = [];
 
   if ('schemaVersion' in root) {
     if (root.schemaVersion !== 2) {
@@ -323,13 +636,20 @@ export async function parseAndValidateImportArchive(
         details: ['Only schemaVersion 2 or legacy flat JSON backups are supported.'],
       };
     }
-    if (root.status === 'incomplete') {
+    if (root.status !== 'complete') {
       return {
         ok: false,
-        error: 'Archive is marked incomplete.',
-        details: Array.isArray(root.unreadableKeys)
+        error: root.status === 'incomplete' ? 'Archive is marked incomplete.' : 'Version 2 archive must declare status "complete".',
+        details: Array.isArray(root.unreadableKeys) && root.unreadableKeys.length > 0
           ? root.unreadableKeys.map((k) => `Unreadable photo: ${String(k)}`)
-          : ['One or more files could not be exported.'],
+          : [`Expected status "complete", found ${JSON.stringify(root.status)}.`],
+      };
+    }
+    if (Array.isArray(root.unreadableKeys) && root.unreadableKeys.length > 0) {
+      return {
+        ok: false,
+        error: 'Archive reports unreadable photo files.',
+        details: root.unreadableKeys.map((k) => `Unreadable photo: ${String(k)}`),
       };
     }
     if (!root.content || typeof root.content !== 'object' || Array.isArray(root.content)) {
@@ -339,15 +659,43 @@ export async function parseAndValidateImportArchive(
         details: ['Expected collections under root.content.'],
       };
     }
+    if (!Array.isArray(root.photos)) {
+      return {
+        ok: false,
+        error: 'Version 2 archive is missing a "photos" array.',
+        details: ['Expected root.photos to be an array (empty [] for zero-photo archives).'],
+      };
+    }
     format = 'v2';
     contentObj = root.content as Record<string, unknown>;
-    rawPhotos = Array.isArray(root.photos) ? root.photos : [];
+    rawPhotos = root.photos;
+
+    // 2A: Validate non-negative integer counts and declared photosExported vs actual array length.
+    if (!root.counts || typeof root.counts !== 'object' || Array.isArray(root.counts)) {
+      details.push('Version 2 archive is missing a "counts" object.');
+    } else {
+      const c = root.counts as Record<string, unknown>;
+      for (const [k, v] of Object.entries(c)) {
+        if (typeof v !== 'number' || !Number.isInteger(v) || v < 0) {
+          details.push(`counts.${k} must be a non-negative integer (found ${JSON.stringify(v)}).`);
+        }
+      }
+      if (typeof c.photosUnreadable === 'number' && c.photosUnreadable > 0) {
+        details.push(`Archive declares ${c.photosUnreadable} unreadable photo(s).`);
+      }
+      if (typeof c.photosExported !== 'number' || !Number.isInteger(c.photosExported) || c.photosExported < 0) {
+        details.push('counts.photosExported must be a non-negative integer.');
+      } else if (c.photosExported !== rawPhotos.length) {
+        details.push(
+          `Photo count mismatch: expected ${c.photosExported} photo(s) from counts.photosExported, found ${rawPhotos.length}.`
+        );
+      }
+    }
   } else {
     format = 'legacy';
     contentObj = root;
   }
 
-  const details: string[] = [];
   for (const col of REQUIRED_COLLECTIONS) {
     if (!Array.isArray(contentObj[col])) {
       details.push(`Missing or invalid collection "${col}".`);
@@ -355,41 +703,99 @@ export async function parseAndValidateImportArchive(
     }
     const idErr = validateUniqueIds(contentObj[col] as unknown[], col);
     if (idErr) details.push(idErr);
+    if (format === 'v2' && root.counts && typeof root.counts === 'object' && !Array.isArray(root.counts)) {
+      const declared = (root.counts as Record<string, unknown>)[col];
+      const actual = (contentObj[col] as unknown[]).length;
+      if (typeof declared === 'number' && Number.isInteger(declared) && declared !== actual) {
+        details.push(`Collection "${col}" count mismatch: expected ${declared}, found ${actual}.`);
+      }
+    }
   }
 
   const photos: DecodedArchivePhoto[] = [];
+  const seenKeys = new Set<string>();
+  let totalDecodedBytes = 0;
+
   if (format === 'v2') {
     for (let i = 0; i < rawPhotos.length; i += 1) {
       const p = rawPhotos[i] as Record<string, unknown> | null;
-      if (!p || typeof p !== 'object') {
+      if (!p || typeof p !== 'object' || Array.isArray(p)) {
         details.push(`photos[${i}] is invalid.`);
         continue;
       }
-      const key = typeof p.key === 'string' ? p.key : `photos[${i}]`;
-      const b64 = typeof p.dataBase64 === 'string' ? p.dataBase64 : '';
-      const expectedSha = typeof p.sha256 === 'string' ? p.sha256.toLowerCase() : '';
-      const expectedSize = typeof p.sizeBytes === 'number' ? p.sizeBytes : -1;
-      const mimeType = typeof p.mimeType === 'string' ? p.mimeType : '';
+      const key = typeof p.key === 'string' ? p.key.trim() : '';
+      if (!key) {
+        details.push(`photos[${i}] is missing a non-empty "key".`);
+        continue;
+      }
+      if (seenKeys.has(key)) {
+        details.push(`Duplicate photo key "${key}".`);
+        continue;
+      }
+      seenKeys.add(key);
+
+      if (p.ownerCollection !== 'team' && p.ownerCollection !== 'projects') {
+        details.push(`Photo "${key}": unsupported ownerCollection (${JSON.stringify(p.ownerCollection)}).`);
+        continue;
+      }
+      const mimeType = typeof p.mimeType === 'string' ? p.mimeType.trim().toLowerCase() : '';
+      if (!ALLOWED_ARCHIVE_MIMES.has(mimeType)) {
+        details.push(`Photo "${key}": unsupported MIME type "${mimeType || 'missing'}".`);
+        continue;
+      }
+      const expectedSize = p.sizeBytes;
+      if (typeof expectedSize !== 'number' || !Number.isInteger(expectedSize) || expectedSize <= 0) {
+        details.push(`Photo "${key}": declared sizeBytes must be a positive integer.`);
+        continue;
+      }
+      if (expectedSize > MAX_ARCHIVE_PHOTO_BYTES) {
+        details.push(`Photo "${key}": size ${expectedSize} exceeds 10 MB limit.`);
+        continue;
+      }
+      const expectedSha = typeof p.sha256 === 'string' ? p.sha256.trim().toLowerCase() : '';
+      if (!SHA256_HEX_RE.test(expectedSha)) {
+        details.push(`Photo "${key}": missing or invalid required SHA-256 checksum.`);
+        continue;
+      }
+      const b64 = typeof p.dataBase64 === 'string' ? p.dataBase64.trim() : '';
+      if (!b64) {
+        details.push(`Photo "${key}": missing base64 data.`);
+        continue;
+      }
+      // 2B: Enforce per-file and total limits BEFORE allocating decoded buffers.
+      const estBytes = estimateBase64Bytes(b64);
+      if (estBytes > MAX_ARCHIVE_PHOTO_BYTES) {
+        details.push(`Photo "${key}": encoded payload exceeds 10 MB per-file limit.`);
+        continue;
+      }
+      if (totalDecodedBytes + estBytes > MAX_ARCHIVE_TOTAL_BYTES) {
+        details.push(`Photo "${key}": archive exceeds 50 MB total decoded media limit.`);
+        continue;
+      }
 
       const bytes = decodeBase64(b64);
       if (!bytes) {
-        details.push(`Photo "${key}": invalid or missing base64 data.`);
+        details.push(`Photo "${key}": invalid base64 encoding.`);
         continue;
       }
-      if (expectedSize >= 0 && bytes.length !== expectedSize) {
+      if (bytes.length !== expectedSize) {
         details.push(`Photo "${key}": byte count mismatch (expected ${expectedSize}, got ${bytes.length}).`);
         continue;
       }
-      if (expectedSha) {
-        const actualSha = await computeSha256Hex(bytes);
-        if (actualSha !== expectedSha) {
-          details.push(`Photo "${key}": SHA-256 checksum mismatch.`);
-          continue;
-        }
+      totalDecodedBytes += bytes.length;
+
+      if (!hasValidImageSignature(bytes, mimeType)) {
+        details.push(`Photo "${key}": invalid image signature for ${mimeType}.`);
+        continue;
+      }
+      const actualSha = await computeSha256Hex(bytes);
+      if (actualSha !== expectedSha) {
+        details.push(`Photo "${key}": SHA-256 checksum mismatch.`);
+        continue;
       }
       photos.push({
         key,
-        ownerCollection: p.ownerCollection === 'projects' ? 'projects' : 'team',
+        ownerCollection: p.ownerCollection,
         mimeType,
         sizeBytes: bytes.length,
         sha256: expectedSha,
@@ -417,6 +823,49 @@ export async function parseAndValidateImportArchive(
     updatedAt: typeof contentObj.updatedAt === 'string' ? contentObj.updatedAt : new Date().toISOString(),
   };
 
+  // 2C: Reconcile archive photo keys against stable team/project IDs without array-position guessing.
+  const photoBindings: ArchivePhotoBinding[] = [];
+  const usedTargets = new Set<string>();
+  for (const photo of photos) {
+    const resolved = resolvePhotoBinding(photo, nextContent);
+    if (resolved.error || !resolved.ownerId) {
+      details.push(resolved.error ?? `Photo "${photo.key}": unable to resolve target record.`);
+      continue;
+    }
+    const targetKey = `${photo.ownerCollection}:${resolved.ownerId}`;
+    if (usedTargets.has(targetKey)) {
+      details.push(`Ambiguous mapping: multiple archive photos target ${targetKey}.`);
+      continue;
+    }
+    usedTargets.add(targetKey);
+    photoBindings.push({
+      key: photo.key,
+      ownerCollection: photo.ownerCollection,
+      ownerId: resolved.ownerId,
+      photo,
+    });
+  }
+
+  if (details.length > 0) {
+    return {
+      ok: false,
+      error: 'Archive reference validation failed. Previous draft left unchanged.',
+      details,
+    };
+  }
+
+  // Distinguish cloud (mediaId) and external (http/https) references in preview summary.
+  let cloudMediaRefsCount = 0;
+  let externalMediaRefsCount = 0;
+  for (const m of nextContent.team) {
+    if (m.mediaId) cloudMediaRefsCount += 1;
+    else if (m.photoUrl && /^https?:\/\//i.test(m.photoUrl)) externalMediaRefsCount += 1;
+  }
+  for (const p of nextContent.projects) {
+    if (p.mediaId) cloudMediaRefsCount += 1;
+    else if (p.imageUrl && /^https?:\/\//i.test(p.imageUrl)) externalMediaRefsCount += 1;
+  }
+
   const addedIds: string[] = [];
   const changedIds: string[] = [];
   const removedIds: string[] = [];
@@ -436,11 +885,59 @@ export async function parseAndValidateImportArchive(
     }
   }
 
+  const packageFingerprintSource = JSON.stringify({
+    contentHashSource: nextContent.updatedAt,
+    photoHashes: photos.map((p) => `${p.key}:${p.sha256}`).sort(),
+    counts,
+  });
+  const packageId = await computeSha256Hex(new TextEncoder().encode(packageFingerprintSource));
+
   return {
     ok: true,
     format,
     content: nextContent,
     photos,
-    diff: { format, counts, photosCount: photos.length, addedIds, changedIds, removedIds },
+    photoBindings,
+    packageId,
+    diff: {
+      format,
+      counts,
+      photosCount: photos.length,
+      cloudMediaRefsCount,
+      externalMediaRefsCount,
+      addedIds,
+      changedIds,
+      removedIds,
+    },
   };
+}
+
+/**
+ * R3-02 (2G): Returns a cloned content object with every archive photo binding
+ * rewritten to its finalized destination mediaId and fresh public display URL.
+ */
+export function rewriteContentWithRestoredMedia(
+  content: CmsState,
+  bindings: readonly ArchivePhotoBinding[],
+  uploadedByKey: ReadonlyMap<string, { mediaId: string; url: string }>
+): CmsState {
+  const cloned = structuredClone(content);
+  for (const binding of bindings) {
+    const uploaded = uploadedByKey.get(binding.key);
+    if (!uploaded) {
+      throw new Error(`Missing finalized upload for archive photo "${binding.key}".`);
+    }
+    if (binding.ownerCollection === 'team') {
+      const member = cloned.team.find((m) => m.id === binding.ownerId);
+      if (!member) throw new Error(`Team member "${binding.ownerId}" not found while mapping "${binding.key}".`);
+      member.mediaId = uploaded.mediaId;
+      member.photoUrl = uploaded.url;
+    } else {
+      const project = cloned.projects.find((p) => p.id === binding.ownerId);
+      if (!project) throw new Error(`Project "${binding.ownerId}" not found while mapping "${binding.key}".`);
+      project.mediaId = uploaded.mediaId;
+      project.imageUrl = uploaded.url;
+    }
+  }
+  return cloned;
 }

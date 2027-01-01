@@ -577,3 +577,44 @@ test('2F–2G: migration planner is idempotent and flags positional idx matches 
   assert.deepEqual(run2.manifest, run1.manifest);
   assert.deepEqual(run2.counts, run1.counts);
 });
+
+test('R3-03 / 2D: POST /admin/revisions/import rejects duplicate IDs and missing/unready mediaIds with 422', async () => {
+  const app = await buildApp({
+    env: makeEnv(),
+    readinessCheck: async () => {},
+    identityStore: createMemoryIdentityStore(),
+    authVerifier: makeVerifier(),
+    contentStore: createMemoryContentStore(sampleContent('BASE')),
+    storageAdapter: createMemoryStorage(),
+  });
+  try {
+    const ed1 = parseCookies(await app.inject({ method: 'POST', url: '/api/v1/auth/session', payload: { idToken: 'tok-editor1-valid' } }));
+    const headers = { cookie: cookieHeader(ed1), 'x-csrf-token': ed1.de_csrf };
+
+    // Missing mediaId -> 422 before draft write
+    const badMediaContent = sampleContent('IMPORTED');
+    badMediaContent.team[0].mediaId = 'med-does-not-exist';
+    const badMediaRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/admin/revisions/import',
+      headers,
+      payload: { baseRevision: 'rev-1', content: badMediaContent },
+    });
+    assert.equal(badMediaRes.statusCode, 422);
+    assert.match(badMediaRes.json().error.message, /med-does-not-exist/);
+
+    // Duplicate ID -> 422 before draft write
+    const dupContent = sampleContent('IMPORTED');
+    dupContent.services.push({ ...dupContent.services[0] });
+    const dupRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/admin/revisions/import',
+      headers,
+      payload: { baseRevision: 'rev-1', content: dupContent },
+    });
+    assert.equal(dupRes.statusCode, 422);
+    assert.match(JSON.stringify(dupRes.json()), /duplicate/i);
+  } finally {
+    await app.close();
+  }
+});

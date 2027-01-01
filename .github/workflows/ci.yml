@@ -24,6 +24,19 @@ jobs:
           cache-dependency-path: design file/website/package-lock.json
       - run: npm ci
       - run: npm run verify
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+      - name: Run Playwright Release A E2E regression suite
+        run: npm run test:e2e
+      - name: Upload Playwright artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-failure-artifacts
+          path: |
+            design file/website/playwright-report/
+            design file/website/test-results/
+          retention-days: 7
 
   backend:
     name: Backend verify & migration check

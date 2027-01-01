@@ -75,4 +75,4 @@ jobs:
       - name: Verify schema push & role seed on disposable PostgreSQL
         run: |
           npx prisma db push --skip-generate
-          SEED_SYNTHETIC_USERS=true npm run prisma:seed
+          SEED_SYNTHETIC_USERS=true npx tsx prisma/seed.ts

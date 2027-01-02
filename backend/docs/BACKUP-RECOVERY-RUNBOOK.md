@@ -70,12 +70,14 @@ Prepare an isolated empty recovery database and destination buckets with **no ac
 - `reclaimUnusedBackupObjects()` defaults to `dryRun: true`, coordinates with the same `backup.lock` (`purpose: 'retention'`), aborts on any unreadable/missing/corrupt manifest, rejects symlinks and paths outside `<BACKUP_DIR>/objects/`, enforces `gracePeriodMs` (default `7` days since `firstSeenUnusedAt` in `orphan-gc-state.json`), and deletes in bounded batches after refreshing the retained set.
 
 ## 6. Escalation Contacts, Stop Conditions & Targets
-- Release decision maker / primary on-call *(authority to pause traffic & approve GO/HOLD)*: _(assign before Phase 2 cutover)_
-- Backup & storage operator *(authority to run/pause backup & restore drills)*: _(assign before Phase 2 cutover)_
-- Security / auth contact *(`aal2` MFA, account suspension & webhook alerts)*: _(assign before Phase 2 cutover)_
-- QA tester *(second-account staging MFA & smoke verification)*: _(assign before Phase 3)_
-- Target **RPO** (acceptable data loss): _(confirm before Phase 5B drill, e.g. `24h`)_
-- Target **RTO** (acceptable recovery time): _(confirm before Phase 5B drill, e.g. `2h`)_
+> **Operating mode:** Solo operator mode (**Anshul Soni**) — no secondary on-call assigned yet. Personal email is intentionally omitted from this repository; update this section before onboarding additional staff.
+
+- Release decision maker / primary on-call *(authority to pause traffic & approve GO/HOLD)*: **Anshul Soni** *(solo operator)*
+- Backup & storage operator *(authority to run/pause backup & restore drills)*: **Anshul Soni** *(solo operator)*
+- Security / auth contact *(`aal2` MFA, account suspension & webhook alerts)*: **Anshul Soni** *(solo operator)*
+- QA tester *(second-account staging MFA & smoke verification)*: **Anshul Soni** *(using a separate second `editor` account/browser profile in Phase 3)*
+- Target **RPO** (acceptable data loss): **`24h`** *(daily scheduled backup)*
+- Target **RTO** (acceptable recovery time): **`2h`** *(restore & verify drill target)*
 - Immediate **stop conditions** (pause traffic / disable sends / halt pruning): identity mismatch, lost write, persistent `503` readiness failure, wrong-recipient mail, or invalid retention timestamp (`R8-01`).
 
 ## 7. Environment Separation Inventory (Redacted Aliases Only)

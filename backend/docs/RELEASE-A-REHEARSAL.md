@@ -4,7 +4,7 @@
 - **Audit reference:** Audit 11 (`218b84d`, **`READY FOR STAGING`**, overall `9.6/10`, readiness `9.3/10`, automated testing `9.9/10`, zero open code defects)
 - **Previous compatible release (rollback target):** `a10d9e0`
 - **Freeze UTC timestamp:** `2027-01-02T07:52:50Z`
-- **Operator:** _(record release owner name when signing off)_
+- **Operator:** **Anshul Soni** *(solo operator mode — no secondary on-call yet; `RPO = 24h`, `RTO = 2h`)*
 - **Git state at freeze:** `## main...official/main` (clean tracked tree; untracked local `graphify-out/` excluded)
 - **Launch decision:** **HOLD** for public traffic & real client data until Phases 2–6 live checks below are completed and signed off.
 
@@ -23,7 +23,7 @@
 
 | Phase | Status | Blocking Condition / Next Action |
 | :--- | :--- | :--- |
-| **Phase 1 — Candidate freeze & rebuild** | **PASS (code) / Contacts PENDING** | Rebuild `92/92` green; fill 4 owner names + RPO/RTO in [BACKUP-RECOVERY-RUNBOOK.md](./BACKUP-RECOVERY-RUNBOOK.md). |
+| **Phase 1 — Candidate freeze & rebuild** | **PASS (Closed)** | Rebuild `92/92` green; solo-operator details (`Anshul Soni`, `RPO = 24h`, `RTO = 2h`) recorded in [BACKUP-RECOVERY-RUNBOOK.md](./BACKUP-RECOVERY-RUNBOOK.md). |
 | **Phase 2 — Production setup (no traffic)** | **PENDING** | Provision dedicated Mumbai (`ap-south-1`) prod Supabase project & buckets, run `prisma:migrate:deploy`, set `NODE_ENV=production` / `SEED_SYNTHETIC_USERS=false` / `ALLOWED_ORIGINS`, deploy API+worker privately, probe `/api/v1/health/ready`. |
 | **Phase 3 — Live 2-account MFA & CMS** | **PENDING** | Profile A `anshulsoni3019@gmail.com` (`owner`, TOTP MFA verified in staging). Add **2nd real `editor` account** in Supabase Auth and rehearse `aal1` deny / `aal2` allow, live `R9-01`/`R10-01`, concurrent `Services + FAQ` edit/conflict/reset/publish. |
 | **Phase 4 — Leads, jobs & Resend domain** | **PENDING** | Configure `STAGING_EXPECTED_*`, run no-send `verify:staging`, verify custom Resend domain DNS, run one approved real-inbox test + cleanup. |

@@ -194,4 +194,10 @@ test('mobile hero wraps by word and drawer stacks above fixed header', () => {
   const backdropZ = Number(css.match(/\.drawer-backdrop\s*\{[^}]*z-index:\s*(\d+)/)?.[1]);
   const drawerZ = Number(css.match(/\.nav-drawer\s*\{[^}]*z-index:\s*(\d+)/)?.[1]);
   assert.ok(headerZ > 0 && headerZ < backdropZ && backdropZ < drawerZ);
+  assert.match(css, /\.drawer-header\s*\{[^}]*align-items:\s*center[^}]*height:\s*var\(--header-height\)/);
+  assert.match(css, /\.nav-drawer \.icon-btn\s*\{[^}]*width:\s*40px;\s*height:\s*40px/);
+  assert.doesNotMatch(css, /\.footer-bottom-bar \.footer-bottom\s*\{[^}]*padding:\s*20px\s+0\b/);
+  assert.match(css, /\.nav-drawer\s*\{[^}]*transform:\s*translateX\(100%\)/);
+  assert.match(css, /\.nav-drawer\.is-open\s*\{[^}]*transform:\s*translateX\(0\)/);
+  assert.match(main, /drawer\.classList\.add\('is-open'\)/);
 });

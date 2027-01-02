@@ -991,14 +991,34 @@ function initChrome(): void {
   const backdrop = document.getElementById('drawerBackdrop');
   const closeBtn = document.getElementById('drawerClose');
 
+  let drawerCloseTimer: number | undefined;
   const setDrawer = (open: boolean) => {
     if (!drawer || !backdrop || !toggle) return;
-    drawer.hidden = !open;
-    backdrop.hidden = !open;
+    if (drawerCloseTimer !== undefined) {
+      window.clearTimeout(drawerCloseTimer);
+      drawerCloseTimer = undefined;
+    }
     toggle.setAttribute('aria-expanded', String(open));
     document.body.style.overflow = open ? 'hidden' : '';
-    if (open) closeBtn?.focus();
-    else toggle.focus();
+    if (open) {
+      drawer.hidden = false;
+      backdrop.hidden = false;
+      // Force layout so the slide-in transition runs from translateX(100%)
+      void drawer.offsetWidth;
+      drawer.classList.add('is-open');
+      backdrop.classList.add('is-open');
+      closeBtn?.focus({ preventScroll: true });
+    } else {
+      drawer.classList.remove('is-open');
+      backdrop.classList.remove('is-open');
+      toggle.focus();
+      const delay = window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 320;
+      drawerCloseTimer = window.setTimeout(() => {
+        drawer.hidden = true;
+        backdrop.hidden = true;
+        drawerCloseTimer = undefined;
+      }, delay);
+    }
   };
 
   toggle?.addEventListener('click', () => setDrawer(true));
@@ -1023,7 +1043,7 @@ function initChrome(): void {
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       closeModal();
-      if (drawer && !drawer.hidden) setDrawer(false);
+      if (drawer?.classList.contains('is-open')) setDrawer(false);
     }
   });
 }

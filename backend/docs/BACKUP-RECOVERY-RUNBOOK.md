@@ -69,7 +69,20 @@ Prepare an isolated empty recovery database and destination buckets with **no ac
 - Automated object deletion remains **OFF** during scheduled backups until operations reviews a dry-run candidate list and approves the first limited run.
 - `reclaimUnusedBackupObjects()` defaults to `dryRun: true`, coordinates with the same `backup.lock` (`purpose: 'retention'`), aborts on any unreadable/missing/corrupt manifest, rejects symlinks and paths outside `<BACKUP_DIR>/objects/`, enforces `gracePeriodMs` (default `7` days since `firstSeenUnusedAt` in `orphan-gc-state.json`), and deletes in bounded batches after refreshing the retained set.
 
-## 6. Escalation Contacts
-- Release owner / primary on-call: _(assign before production launch)_
-- Backup & storage operations: _(assign before production launch)_
-- Security / auth (`aal2` MFA & webhook alerts): _(assign before production launch)_
+## 6. Escalation Contacts, Stop Conditions & Targets
+- Release decision maker / primary on-call *(authority to pause traffic & approve GO/HOLD)*: _(assign before Phase 2 cutover)_
+- Backup & storage operator *(authority to run/pause backup & restore drills)*: _(assign before Phase 2 cutover)_
+- Security / auth contact *(`aal2` MFA, account suspension & webhook alerts)*: _(assign before Phase 2 cutover)_
+- QA tester *(second-account staging MFA & smoke verification)*: _(assign before Phase 3)_
+- Target **RPO** (acceptable data loss): _(confirm before Phase 5B drill, e.g. `24h`)_
+- Target **RTO** (acceptable recovery time): _(confirm before Phase 5B drill, e.g. `2h`)_
+- Immediate **stop conditions** (pause traffic / disable sends / halt pruning): identity mismatch, lost write, persistent `503` readiness failure, wrong-recipient mail, or invalid retention timestamp (`R8-01`).
+
+## 7. Environment Separation Inventory (Redacted Aliases Only)
+Never place passwords, tokens, connection strings, QR codes, or manual MFA keys in this table.
+
+| Environment | Purpose | DB / Storage Region | Supabase Ref / Bucket Aliases | Hostname & Email Destination | Status |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **`staging`** | Synthetic edits, 2-account MFA, backup/email drills | Tokyo (`ap-northeast-1`) | `bnestkxmtrhiqbvblbbz` (`de-public`, `de-private`) | Local/staging web host; approved test inbox only | **Active (staging)** |
+| **`recovery`** | Independent source-denied restore drill (`R6-04` / `R7-02`) | Mumbai (`ap-south-1`) | _(provision separate project & `TARGET_*` + `RECOVERY_EXPECTED_*` aliases)_ | Separate recovery preview host; no source URLs | **PENDING** |
+| **`production`** | Live public traffic & final smoke checks | Mumbai (`ap-south-1`) | _(provision dedicated prod project & buckets)_ | Production HTTPS domain; verified custom Resend sender | **PENDING** |

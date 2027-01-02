@@ -1081,16 +1081,24 @@ function initHeroLenisIntro(): void {
     if (node.nodeType === Node.TEXT_NODE) {
       const frag = document.createDocumentFragment();
       const text = node.textContent ?? '';
+      // Group characters per word so narrow viewports never break mid-word
+      let wordSpan: HTMLSpanElement | null = null;
       for (const ch of text) {
         if (ch === ' ') {
+          wordSpan = null;
           frag.appendChild(document.createTextNode(' '));
         } else {
+          if (!wordSpan) {
+            wordSpan = document.createElement('span');
+            wordSpan.className = 'lenis-word';
+            frag.appendChild(wordSpan);
+          }
           const span = document.createElement('span');
           span.className = 'lenis-char';
           span.setAttribute('aria-hidden', 'true');
           span.style.setProperty('--i', String(charIndex));
           span.textContent = ch;
-          frag.appendChild(span);
+          wordSpan.appendChild(span);
           charIndex += 1;
         }
       }

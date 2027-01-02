@@ -182,3 +182,16 @@ test('A3 / BUG-07: Sales Inbox UI connects leads list, detail, metrics, jobs, an
   assert.match(leadsUi, /\/convert/);
   assert.match(leadsUi, /listController\?\.abort\(\)/);
 });
+
+test('mobile hero wraps by word and drawer stacks above fixed header', () => {
+  const css = read('src/styles.css');
+  const main = read('src/main.ts');
+  assert.match(main, /wordSpan\.className\s*=\s*'lenis-word'/);
+  assert.match(css, /\.lenis-word\s*\{[^}]*white-space:\s*nowrap/);
+  assert.match(css, /\.hero-copy h1\s*\{[^}]*font-size:\s*clamp\(2\.25rem,/);
+  assert.match(css, /\.nav-drawer :focus-visible/);
+  const headerZ = Number(css.match(/\.site-header\s*\{[^}]*z-index:\s*(\d+)/)?.[1]);
+  const backdropZ = Number(css.match(/\.drawer-backdrop\s*\{[^}]*z-index:\s*(\d+)/)?.[1]);
+  const drawerZ = Number(css.match(/\.nav-drawer\s*\{[^}]*z-index:\s*(\d+)/)?.[1]);
+  assert.ok(headerZ > 0 && headerZ < backdropZ && backdropZ < drawerZ);
+});

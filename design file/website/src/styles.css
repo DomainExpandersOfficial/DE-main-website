@@ -189,7 +189,8 @@ svg {
 }
 
 .section-dark :focus-visible,
-.site-footer :focus-visible {
+.site-footer :focus-visible,
+.nav-drawer :focus-visible {
   outline-color: var(--accent-on-dark);
 }
 
@@ -508,7 +509,7 @@ svg {
   left: 0;
   right: 0;
   width: 100%;
-  z-index: 1000;
+  z-index: 100;
   height: var(--header-height);
   background: transparent;
   border-bottom: none;
@@ -948,7 +949,7 @@ body {
 
 .hero-copy h1 {
   font-family: var(--font-display);
-  font-size: clamp(3.35rem, 7.6vw, 6.25rem);
+  font-size: clamp(2.25rem, 7.6vw, 6.25rem);
   font-weight: 800;
   color: var(--ink);
   margin: 0 auto;
@@ -3875,6 +3876,11 @@ body {
   overflow: hidden;
   padding-bottom: 0.08em;
   margin-bottom: -0.04em;
+}
+
+.lenis-word {
+  display: inline-block;
+  white-space: nowrap;
 }
 
 .lenis-char {

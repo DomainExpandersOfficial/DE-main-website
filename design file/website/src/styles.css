@@ -2630,6 +2630,18 @@ body {
 /* ==========================================================================
    RESPONSIVE
    ========================================================================== */
+/* Use hamburger drawer on tablets too so the floating nav bar never crowds or overlaps */
+@media (max-width: 1024px) {
+  .primary-nav,
+  .header-cta {
+    display: none;
+  }
+
+  .menu-toggle {
+    display: flex;
+  }
+}
+
 @media (max-width: 1020px) {
 
   .hero-strip,
@@ -2675,15 +2687,6 @@ body {
 @media (max-width: 720px) {
   .section {
     padding: 64px 0;
-  }
-
-  .primary-nav,
-  .header-cta {
-    display: none;
-  }
-
-  .menu-toggle {
-    display: flex;
   }
 
   .hero {

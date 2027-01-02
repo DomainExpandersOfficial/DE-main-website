@@ -200,4 +200,5 @@ test('mobile hero wraps by word and drawer stacks above fixed header', () => {
   assert.match(css, /\.nav-drawer\s*\{[^}]*transform:\s*translateX\(100%\)/);
   assert.match(css, /\.nav-drawer\.is-open\s*\{[^}]*transform:\s*translateX\(0\)/);
   assert.match(main, /drawer\.classList\.add\('is-open'\)/);
+  assert.match(css, /@media \(max-width: 1024px\)\s*\{[^}]*\.primary-nav,[\s\S]*?\.menu-toggle\s*\{\s*display:\s*flex;/);
 });
